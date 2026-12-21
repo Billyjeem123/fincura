@@ -1,0 +1,22 @@
+# Block sensitive root-level files (only relevant if the document root is the project folder)
+<IfModule mod_authz_core.c>
+    <FilesMatch "^(\.env(\..*)?|composer\.(json|lock)|package(-lock)?\.json|artisan|phpunit\.xml|vite\.config\.js|.*\.(pem|key|sql|log))$">
+        Require all denied
+    </FilesMatch>
+</IfModule>
+<IfModule !mod_authz_core.c>
+    <FilesMatch "^(\.env(\..*)?|composer\.(json|lock)|package(-lock)?\.json|artisan|phpunit\.xml|vite\.config\.js|.*\.(pem|key|sql|log))$">
+        Order allow,deny
+        Deny from all
+    </FilesMatch>
+</IfModule>
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Never expose VCS / CI folders
+    RewriteRule ^\.(git|github)(/|$) - [F,L]
+
+    # Original routing rule (unchanged): send everything to /public
+    RewriteRule ^(.*)$ public/$1 [L]
+</IfModule>

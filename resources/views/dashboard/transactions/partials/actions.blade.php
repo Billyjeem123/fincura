@@ -1,0 +1,22 @@
+<button class="btn btn-sm btn-primary view-transaction"
+        data-bs-toggle="modal"
+        data-bs-target="#transactionDetailModal"
+        data-id="{{ $txn->id }}"
+        data-reference="{{ $txn->transaction_reference }}"
+        data-user="{{ $txn->user->first_name ?? 'N/A' }}"
+        data-email="{{ $txn->user->email ?? 'N/A' }}"
+        data-provider="{{ ucfirst($txn->provider ?? 'N/A') }}"
+        data-channel="{{ $txn->channel ?? 'N/A' }}"
+        data-amount="{{ number_format($txn->amount, 2) }}"
+        data-before="{{ number_format($txn->amount_before, 2) }}"
+        data-after="{{ number_format($txn->amount_after, 2) }}"
+        data-currency="{{ $txn->currency }}"
+        data-status="{{ $txn->status }}"
+        data-service="{{ $txn->service_type ?? 'N/A' }}"
+        data-description="{{ $txn->description ?? 'N/A' }}"
+        data-created="{{ $txn->created_at->format('d/m/Y h:i A') }}"
+        data-updated="{{ $txn->updated_at->format('d/m/Y h:i A') }}"
+        data-provider-response="{{ is_string($txn->provider_response) ? $txn->provider_response : json_encode($txn->provider_response) }}"
+>
+    <i class="uil-eye"></i>
+</button>

@@ -1,0 +1,181 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - master      # Bilpay staging/dev (FTP)
+      - davypay     # DavyPay production (SSH)
+      - zappapay    # ZappaPay production (SSH)
+      - billvault   # BillVault production (SSH)
+      - fincura   # Fincura production (SSH)
+      - kobo   # Fincura production (SSH)
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 🚀 Start Deployment
+        run: echo "Starting deployment process...."
+
+      - uses: actions/checkout@v3
+
+      - name: 🔹 Display Deployment Branch
+        run: echo "Deploying to '${{ github.ref_name }}' branch"
+
+      - name: ⚙️ Set Deployment Info Based on Branch
+        run: |
+          echo "Setting credentials and path for branch: ${{ github.ref_name }}"
+
+          # MASTER BRANCH - Bilpay Staging (FTP)
+          if [ "${{ github.ref_name }}" == "master" ]; then
+            echo "DEPLOY_METHOD=ftp" >> $GITHUB_ENV
+            echo "FTP_SERVER=${{ secrets.DEV_SSH_HOST }}" >> $GITHUB_ENV
+            echo "FTP_USERNAME=${{ secrets.DEV_SSH_USER }}" >> $GITHUB_ENV
+            echo "FTP_PASSWORD=${{ secrets.DEV_SSH_PASSWORD }}" >> $GITHUB_ENV
+            echo "FTP_TARGET_DIR=billia.smartrobtech.co.uk/billia/" >> $GITHUB_ENV
+            echo "BRAND_NAME=Bilpay Staging" >> $GITHUB_ENV
+
+          # DAVYPAY BRANCH - DavyPay Production (SSH)
+          elif [ "${{ github.ref_name }}" == "davypay" ]; then
+            echo "DEPLOY_METHOD=ssh" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.DAVYPAY_SSH_HOST }}" >> $GITHUB_ENV
+            echo "DEPLOY_USER=${{ secrets.DAVYPAY_SSH_USER }}" >> $GITHUB_ENV
+            echo "DEPLOY_PORT=22" >> $GITHUB_ENV
+            echo "DEPLOY_PATH=/home/wwwdavyp/api.davypay.com" >> $GITHUB_ENV
+            echo "BRAND_NAME=DavyPay" >> $GITHUB_ENV
+
+          # ZAPPAPAY BRANCH - ZappaPay Production (SSH)
+          elif [ "${{ github.ref_name }}" == "zappapay" ]; then
+            echo "DEPLOY_METHOD=ssh" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.ZAPPAPAY_SSH_HOST }}" >> $GITHUB_ENV
+            echo "DEPLOY_USER=${{ secrets.ZAPPAPAY_SSH_USER }}" >> $GITHUB_ENV
+            echo "DEPLOY_PORT=22" >> $GITHUB_ENV
+            echo "DEPLOY_PATH=/home/myzappap/api.myzappapay.com" >> $GITHUB_ENV
+            echo "BRAND_NAME=ZappaPay" >> $GITHUB_ENV
+
+          # BILLVAULT BRANCH - BillVault Production (FTP)
+          elif [ "${{ github.ref_name }}" == "billvault" ]; then
+            echo "DEPLOY_METHOD=ssh" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.BILLVAULT_SSH_HOST }}" >> $GITHUB_ENV
+            echo "DEPLOY_PORT=22" >> $GITHUB_ENV
+            echo "DEPLOY_USER=${{ secrets.BILLVAULT_SSH_USER }}" >> $GITHUB_ENV
+            echo "DEPLOY_PATH=/home/billvaul/prod.billvault.org" >> $GITHUB_ENV
+            echo "BRAND_NAME=Billvault" >> $GITHUB_ENV
+
+
+          # Kobo BRANCH - Kobo Production (FTP)
+          elif [ "${{ github.ref_name }}" == "kobo" ]; then
+            echo "DEPLOY_METHOD=ssh" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.KOBO_SSH_HOST }}" >> $GITHUB_ENV
+            echo "DEPLOY_PORT=21098" >> $GITHUB_ENV
+            echo "DEPLOY_USER=${{ secrets.KOBO_SSH_USER }}" >> $GITHUB_ENV
+            echo "DEPLOY_PATH=/home/koboytnv/admin.kobovault.com" >> $GITHUB_ENV
+            echo "BRAND_NAME=Kobo" >> $GITHUB_ENV
+
+
+          # FINCURA BRANCH - Fincura Production (SSH)
+          elif [ "${{ github.ref_name }}" == "fincura" ]; then
+           echo "DEPLOY_METHOD=ssh" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.FINCURA_SSH_HOST }}" >> $GITHUB_ENV
+            echo "DEPLOY_PORT=21098" >> $GITHUB_ENV
+            echo "DEPLOY_USER=${{ secrets.FINCURA_SSH_USER }}" >> $GITHUB_ENV
+            echo "DEPLOY_PATH=/home/fineeiif/prod.fincurang.com" >> $GITHUB_ENV
+            echo "BRAND_NAME=Fincura" >> $GITHUB_ENV
+
+
+
+          else
+            echo "❌ Unknown branch, skipping deployment"
+            exit 1
+          fi
+
+      - name: 📍 Show Deployment Target
+        run: |
+          echo "Deploying ${{ env.BRAND_NAME }} using ${{ env.DEPLOY_METHOD }}"
+          if [ "${{ env.DEPLOY_METHOD }}" == "ftp" ]; then
+            echo "  FTP Server: ${{ env.FTP_SERVER }}"
+            echo "  Target Dir: ${{ env.FTP_TARGET_DIR }}"
+          else
+            echo "  SSH Host: ${{ env.DEPLOY_HOST }}"
+            echo "  SSH User: ${{ env.DEPLOY_USER }}"
+            echo "  Deploy Path: ${{ env.DEPLOY_PATH }}"
+          fi
+
+      # ==== FTP DEPLOYMENT (for master and billvault branches) ====
+      - name: 📦 Deploy via FTP
+        if: env.DEPLOY_METHOD == 'ftp'
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.4
+        with:
+          server: ${{ env.FTP_SERVER }}
+          username: ${{ env.FTP_USERNAME }}
+          password: ${{ env.FTP_PASSWORD }}
+          protocol: ftps
+          port: 21
+          server-dir: ${{ env.FTP_TARGET_DIR }}
+          local-dir: ./
+          exclude: |
+            **/.git*
+            **/.git*/**
+            **/node_modules/**
+            .env
+            .env.*
+            storage/logs/**
+            storage/keys/**
+            bootstrap/cache/**
+            tests/**
+            public/billy.php
+            kyc.php
+            test.php
+            test-former.php
+
+      # ==== SSH DEPLOYMENT (for davypay and zappapay branches) ====
+      - name: 🕵️‍♂️ Check if Migration Files Changed
+        if: env.DEPLOY_METHOD == 'ssh'
+        id: migration-check
+        run: |
+          git fetch origin ${{ github.ref_name }} || true
+          if git diff --name-only ${{ github.event.before }} ${{ github.sha }} | grep -qE '^database/migrations/'; then
+            echo "MIGRATION_CHANGED=true" >> $GITHUB_ENV
+          else
+            echo "MIGRATION_CHANGED=false" >> $GITHUB_ENV
+          fi
+
+      - name: 📦 Upload Files via SCP
+        if: env.DEPLOY_METHOD == 'ssh'
+        uses: appleboy/scp-action@v0.1.4
+        with:
+          host: ${{ env.DEPLOY_HOST }}
+          username: ${{ env.DEPLOY_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: ${{ env.DEPLOY_PORT }}
+          source: "."
+          target: ${{ env.DEPLOY_PATH }}
+          rm: false
+
+      - name: 🔧 Run Post-Deploy Commands on Server
+        if: env.DEPLOY_METHOD == 'ssh'
+        uses: appleboy/ssh-action@v1.0.0
+        with:
+          host: ${{ env.DEPLOY_HOST }}
+          username: ${{ env.DEPLOY_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: ${{ env.DEPLOY_PORT }}
+          script: |
+            cd ${{ env.DEPLOY_PATH }}
+            rm -rf public/billy.php kyc.php test.php test-former.php
+            [ -f .env ] && chmod 600 .env
+            [ -d storage/keys ] && chmod -R 700 storage/keys
+            php artisan optimize:clear
+
+            if [ "${{ env.MIGRATION_CHANGED }}" = "true" ]; then
+              echo "🚨 Migration files changed — running migrations..."
+              php artisan migrate --force
+            else
+              echo "✅ No migration changes detected. Skipping migrations."
+            fi
+
+
+      - name: ✅ Deployment Status
+        run: echo "Deployment of ${{ env.BRAND_NAME }} to '${{ github.ref_name }}' completed successfully!"
