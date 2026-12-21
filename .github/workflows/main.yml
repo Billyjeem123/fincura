@@ -8,6 +8,7 @@ on:
   pull_request:
     branches:
       - master     # Runs tests on PRs from stagging -> master BEFORE merge
+  workflow_dispatch: # Allows manual re-run from GitHub Actions UI after configuring secrets
 
 # Prevent overlapping deployments to the same environment while never cancelling an in-flight deploy
 concurrency:
@@ -34,7 +35,7 @@ jobs:
           coverage: none
 
       - name: Install Composer Dependencies
-        run: composer install --no-interaction --prefer-dist --optimize-autoloader --ignore-platform-req=ext-http
+        run: composer install --no-interaction --prefer-dist --optimize-autoloader
 
       - name: Prepare Isolated Test Environment
         run: |
@@ -56,7 +57,7 @@ jobs:
   deploy:
     name: Deploy (${{ github.ref_name }})
     needs: test
-    if: github.event_name == 'push' && (github.ref_name == 'stagging' || github.ref_name == 'master')
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref_name == 'stagging' || github.ref_name == 'master')
     runs-on: ubuntu-latest
 
     steps:
@@ -83,6 +84,19 @@ jobs:
             exit 1
           fi
 
+      - name: Verify SSH Deployment Secrets Are Configured
+        env:
+          SSH_KEY_VAL: ${{ secrets.FINCURA_SSH_PRIVATE_KEY || secrets.SSH_PRIVATE_KEY }}
+        run: |
+          MISSING=""
+          [ -z "${{ env.DEPLOY_HOST }}" ] && MISSING="$MISSING FINCURA_SSH_HOST"
+          [ -z "${{ env.DEPLOY_USER }}" ] && MISSING="$MISSING FINCURA_SSH_USER"
+          [ -z "$SSH_KEY_VAL" ] && MISSING="$MISSING SSH_PRIVATE_KEY (or FINCURA_SSH_PRIVATE_KEY)"
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing GitHub Repository Secrets:$MISSING. Add them under GitHub Repo -> Settings -> Secrets and variables -> Actions, then click Re-run failed jobs."
+            exit 1
+          fi
+
       - name: Setup PHP & Install Production Vendor Dependencies
         uses: shivammathur/setup-php@v2
         with:
@@ -91,7 +105,7 @@ jobs:
           coverage: none
 
       - name: Install Production Composer Packages (No Dev)
-        run: composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader --ignore-platform-req=ext-http
+        run: composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader
 
       - name: Detect Database Migration Changes
         run: |

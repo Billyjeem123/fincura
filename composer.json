@@ -20,9 +20,7 @@
         "laravel/tinker": "^2.8",
         "predis/predis": "^3.3",
         "spatie/laravel-permission": "^6.20",
-        "thiagoalessio/tesseract_ocr": "^2.13",
         "yajra/laravel-datatables-oracle": "^10.0",
-        "ext-http": "*",
         "ext-mbstring": "*"
     },
     "require-dev": {
@@ -74,6 +72,9 @@
         "optimize-autoloader": true,
         "preferred-install": "dist",
         "sort-packages": true,
+        "platform": {
+            "php": "8.2.28"
+        },
         "allow-plugins": {
             "pestphp/pest-plugin": true
         }
