@@ -30,7 +30,14 @@ class SafeHavenApiService
         $this->baseUrl = config('services.safehaven_api.base_url');
         $this->clientId = config('services.safehaven_api.client_id');
         $this->privateKey = config('services.safehaven_api.private_key');
-        $this->default_account = config('services.safehaven_api.default_account') ?? Settings::get('safehaven_sweep_account');
+        $this->default_account = config('services.safehaven_api.default_account');
+        if ($this->default_account === null) {
+            try {
+                $this->default_account = Settings::get('safehaven_sweep_account');
+            } catch (\Throwable) {
+                $this->default_account = null;
+            }
+        }
         $this->callback_url = config('services.safehaven_api.callback_url');
     }
 
