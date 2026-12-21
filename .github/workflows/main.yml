@@ -67,17 +67,15 @@ jobs:
 
       - name: Resolve Environment Target
         run: |
+          echo "DEPLOY_HOST=${{ secrets.FINCURA_SSH_HOST }}" >> $GITHUB_ENV
+          echo "DEPLOY_USER=${{ secrets.FINCURA_SSH_USER }}" >> $GITHUB_ENV
+          echo "DEPLOY_PORT=21098" >> $GITHUB_ENV
+
           if [ "${{ github.ref_name }}" = "stagging" ]; then
             echo "ENV_LABEL=Fincura Stagging (https://stagging.fincurang.com/)" >> $GITHUB_ENV
-            echo "DEPLOY_HOST=${{ secrets.FINCURA_STAGGING_SSH_HOST || secrets.FINCURA_SSH_HOST }}" >> $GITHUB_ENV
-            echo "DEPLOY_USER=${{ secrets.FINCURA_STAGGING_SSH_USER || secrets.FINCURA_SSH_USER }}" >> $GITHUB_ENV
-            echo "DEPLOY_PORT=${{ secrets.FINCURA_STAGGING_SSH_PORT || '21098' }}" >> $GITHUB_ENV
-            echo "DEPLOY_PATH=${{ secrets.FINCURA_STAGGING_DEPLOY_PATH || '/home/fineeiif/stagging.fincurang.com' }}" >> $GITHUB_ENV
+            echo "DEPLOY_PATH=/home/fineeiif/stagging.fincurang.com" >> $GITHUB_ENV
           elif [ "${{ github.ref_name }}" = "master" ]; then
             echo "ENV_LABEL=Fincura Production (https://prod.fincurang.com/)" >> $GITHUB_ENV
-            echo "DEPLOY_HOST=${{ secrets.FINCURA_SSH_HOST }}" >> $GITHUB_ENV
-            echo "DEPLOY_USER=${{ secrets.FINCURA_SSH_USER }}" >> $GITHUB_ENV
-            echo "DEPLOY_PORT=${{ secrets.FINCURA_SSH_PORT || '21098' }}" >> $GITHUB_ENV
             echo "DEPLOY_PATH=/home/fineeiif/prod.fincurang.com" >> $GITHUB_ENV
           else
             echo "Unsupported branch: ${{ github.ref_name }}"
@@ -86,12 +84,12 @@ jobs:
 
       - name: Verify SSH Deployment Secrets Are Configured
         env:
-          SSH_KEY_VAL: ${{ secrets.FINCURA_SSH_PRIVATE_KEY || secrets.SSH_PRIVATE_KEY }}
+          SSH_KEY_VAL: ${{ secrets.SSH_PRIVATE_KEY || secrets.FINCURA_SSH_PRIVATE_KEY }}
         run: |
           MISSING=""
           [ -z "${{ env.DEPLOY_HOST }}" ] && MISSING="$MISSING FINCURA_SSH_HOST"
           [ -z "${{ env.DEPLOY_USER }}" ] && MISSING="$MISSING FINCURA_SSH_USER"
-          [ -z "$SSH_KEY_VAL" ] && MISSING="$MISSING SSH_PRIVATE_KEY (or FINCURA_SSH_PRIVATE_KEY)"
+          [ -z "$SSH_KEY_VAL" ] && MISSING="$MISSING SSH_PRIVATE_KEY"
           if [ -n "$MISSING" ]; then
             echo "::error::Missing GitHub Repository Secrets:$MISSING. Add them under GitHub Repo -> Settings -> Secrets and variables -> Actions, then click Re-run failed jobs."
             exit 1
@@ -140,7 +138,7 @@ jobs:
         with:
           host: ${{ env.DEPLOY_HOST }}
           username: ${{ env.DEPLOY_USER }}
-          key: ${{ secrets.FINCURA_SSH_PRIVATE_KEY || secrets.SSH_PRIVATE_KEY }}
+          key: ${{ secrets.SSH_PRIVATE_KEY || secrets.FINCURA_SSH_PRIVATE_KEY }}
           port: ${{ env.DEPLOY_PORT }}
           source: "fincura-release.tar.gz"
           target: "${{ env.DEPLOY_PATH }}"
@@ -150,7 +148,7 @@ jobs:
         with:
           host: ${{ env.DEPLOY_HOST }}
           username: ${{ env.DEPLOY_USER }}
-          key: ${{ secrets.FINCURA_SSH_PRIVATE_KEY || secrets.SSH_PRIVATE_KEY }}
+          key: ${{ secrets.SSH_PRIVATE_KEY || secrets.FINCURA_SSH_PRIVATE_KEY }}
           port: ${{ env.DEPLOY_PORT }}
           script: |
             set -e
@@ -169,16 +167,22 @@ jobs:
             [ -f config/firebase.json ] && chmod 600 config/firebase.json
             [ -d storage/keys ] && chmod -R 700 storage/keys
 
-            # Run migrations only when migration files changed (or on initial stagging setup)
-            if [ "${{ env.MIGRATION_CHANGED }}" = "true" ]; then
-              echo "Running database migrations on ${{ env.ENV_LABEL }}..."
-              php artisan migrate --force
-            fi
+            if [ -f .env ]; then
+              php artisan optimize:clear
 
-            # Rebuild Laravel caches atomically & gracefully signal queue workers
-            php artisan config:cache
-            php artisan route:cache
-            php artisan view:cache
-            php artisan queue:restart
+              # Run migrations only when migration files changed (or on initial stagging setup)
+              if [ "${{ env.MIGRATION_CHANGED }}" = "true" ]; then
+                echo "Running database migrations on ${{ env.ENV_LABEL }}..."
+                php artisan migrate --force
+              fi
+
+              # Rebuild config & view caches and gracefully signal queue workers
+              php artisan config:cache
+              php artisan view:cache
+              php artisan queue:restart || true
+            else
+              echo "WARNING: Release extracted to ${{ env.DEPLOY_PATH }}, but .env was not found on the server yet."
+              echo "Upload your environment .env to ${{ env.DEPLOY_PATH }}/.env and run: php artisan migrate --force"
+            fi
 
             echo "Successfully deployed ${{ env.ENV_LABEL }} at commit ${{ github.sha }}"
