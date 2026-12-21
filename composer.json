@@ -1,8 +1,8 @@
 {
-    "name": "laravel/laravel",
+    "name": "fincura/platform",
     "type": "project",
-    "description": "The Laravel Framework.",
-    "keywords": ["framework", "laravel"],
+    "description": "Fincura — Multi-provider fintech and digital payments platform (wallets, bank transfers, VTU bills, virtual cards, crypto, gift cards, and KYC).",
+    "keywords": ["fincura", "fintech", "payments", "laravel"],
     "license": "MIT",
     "require": {
         "php": "^8.1",

@@ -126,6 +126,7 @@ jobs:
             --exclude='.phpunit*' \
             --exclude='tests' \
             --exclude='docs' \
+            --exclude='PROJECT_KNOWLEDGE.md' \
             --exclude='node_modules' \
             --exclude='storage/*' \
             --exclude='bootstrap/cache/*.php' \
