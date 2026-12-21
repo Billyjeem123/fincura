@@ -148,7 +148,7 @@ final class InitializeStrollwallet
 
     public function getStrowalletMode(): ?string
     {
-        return env('STROWALLET_MODE') === 'sandbox' ? 'sandbox' : null;
+        return config('services.strollwallet.mode') === 'sandbox' ? 'sandbox' : null;
     }
 
 }

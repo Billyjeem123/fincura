@@ -22,12 +22,9 @@ class ReloadlyService
 
     public function __construct()
     {
-        $this->clientId = env('RELOADLY_CLIENT_ID');
-        $this->clientSecret = env('RELOADLY_CLIENT_SECRET');
+        $this->clientId = config('services.reloadly.client_id');
+        $this->clientSecret = config('services.reloadly.client_secret');
         $this->authUrl = 'https://auth.reloadly.com/oauth/token';
-//        $this->giftcardBaseUrl = env('APP_ENV') === 'local'
-//            ? 'https://giftcards-sandbox.reloadly.com'
-//            : 'https://giftcards.reloadly.com';
 
         $this->giftcardBaseUrl = app()->environment('production')
             ? 'https://giftcards.reloadly.com'

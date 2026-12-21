@@ -33,10 +33,6 @@ class EventServiceProvider extends ServiceProvider
         \App\Events\ReferralRewardEarned::class => [
             \App\Listeners\HandleReferralReward::class,
         ],
-
-        \App\Events\InitialBalanceTransferTriggered::class => [
-            \App\Listeners\ProcessInitialTransfer::class,
-        ],
         \App\Events\UserVerifiedForNomba::class => [
             \App\Listeners\CreateNombaVirtualAccount::class,
         ],

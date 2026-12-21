@@ -1,6 +1,5 @@
 <?php
 
-use App\Http\Controllers\v1\Admin\EpinRateController;
 use App\Http\Controllers\v1\Admin\NetworkProviderController;
 use App\Http\Controllers\v1\Auth\AccountDeletionController;
 use App\Http\Controllers\v1\Auth\PasswordResetController;
@@ -10,33 +9,23 @@ use App\Http\Controllers\v1\Beneficiary\BeneficiaryController;
 use App\Http\Controllers\v1\Bill\BillController;
 use App\Http\Controllers\v1\Crypto\CryptoController;
 use App\Http\Controllers\v1\Crypto\CryptoSettingController;
-use App\Http\Controllers\v1\Esim\EsimController;
-use App\Http\Controllers\v1\Flight\FlightController;
 use App\Http\Controllers\v1\Kyc\KycController;
 use App\Http\Controllers\v1\Notification\NotificationController;
-use App\Http\Controllers\v1\Payment\NinePaymentController;
-use App\Http\Controllers\v1\Payment\NinePsbTransferController;
 use App\Http\Controllers\v1\Payment\NombaController;
 use App\Http\Controllers\v1\Payment\NombaTransferController;
 use App\Http\Controllers\v1\Payment\NombaWalletTransferController;
 use App\Http\Controllers\v1\Payment\PaymentChargesController;
-use App\Http\Controllers\v1\Payment\PaystackController;
-use App\Http\Controllers\v1\Payment\PaystackTransferController;
 use App\Http\Controllers\v1\Payment\SafeHavenController;
 use App\Http\Controllers\v1\Payment\SecureInAppTransferController;
 use App\Http\Controllers\v1\Referrral\ReferralController;
-use App\Http\Controllers\v1\Sms\SmsController;
 use App\Http\Controllers\v1\Tier\TierController;
 use App\Http\Controllers\v1\Transaction\TransactionController;
 use App\Http\Controllers\v1\Upload\UploadController;
-use App\Http\Controllers\v1\VirtualCard\CardController;
-use App\Http\Controllers\v1\VirtualCard\EversendCardController;
 use App\Http\Controllers\v1\VirtualCard\GiftCardController;
 use App\Http\Controllers\v1\VirtualCard\StrollWalletController;
 use App\Http\Controllers\v1\VirtualCard\StroUsdtController;
 use App\Http\Controllers\v1\VirtualCard\VirtualCardFeeController;
 use App\Http\Controllers\v1\Webhook\CardWebhookController;
-use App\Http\Controllers\v1\AI\AiAssistantController;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Route;
@@ -89,7 +78,6 @@ Route::prefix('bill')->middleware(['auth:sanctum'])->group(function () {
     Route::get('/get-cable-lists', [BillController::class, 'get_cable_lists']);
     Route::get('/verify-cable', [BillController::class, 'verify_cable']);
     Route::post('/buy-cable', [BillController::class, 'buy_cable'])->middleware(['idempotency:true','throttle:5,1']);
-    Route::post('/requery', [BillController::class, 'test']);
 
     # Electricity
     Route::get('/get-electricity-lists-option', [BillController::class, 'get_electricity_lists_option']);
@@ -159,24 +147,13 @@ Route::prefix('webhook')->group(function () {
     Route::post('/nomba', [\App\Http\Controllers\v1\Webhook\NombaWebhookController::class, 'nombaWebhook']);
     Route::get('/safehaven', fn() => response('Webhook active', 200));
     Route::post('/safehaven/{token?}', [\App\Http\Controllers\v1\Webhook\SafeHavenWebhookController::class, 'safeHavenWebhook']);
-    Route::post('/9psb', [\App\Http\Controllers\v1\Webhook\NINEPSBWebhookController::class, 'handle9PSBWebhook']);
+    Route::post('/korapay', [\App\Http\Controllers\v1\Webhook\KoraPayWebhookController::class, 'handle']);
     Route::post('/verify-vtu-bills', [\App\Http\Controllers\v1\Webhook\VTpassWebhookController::class, 'processVtPassWebHook']);
-    Route::post('/paystack', [\App\Http\Controllers\v1\Webhook\PaystackWebhookController::class, 'paystackWebhook']);
-    Route::post('/redbiller', [\App\Http\Controllers\v1\Webhook\RedbillerWebhookController::class, 'redBiller3dWebhook']);
     Route::post('/kyc', [\App\Http\Controllers\v1\Webhook\DojahWebhookController::class, 'dojahWebhook']);
     Route::post('/virtual-card', [\App\Http\Controllers\v1\Webhook\StrollWalletWebhookController::class, 'handle'])->middleware('verify.strowallet');
-    Route::post('/esim', [\App\Http\Controllers\v1\Webhook\EsimWebhookController::class, 'processEsim']);
 });
 
 Route::prefix('payment')->group(function () {
-
-    /*
-    |--------------------------------------------------------------------------
-    | Paystack Routes
-    |--------------------------------------------------------------------------
-    */
-    Route::post('/paystack-initiate-payment', [PaystackController::class, 'initializeTransaction'])->middleware('auth:sanctum');
-    Route::get('/paystack-callback', [PayStackController::class, 'verifyTransaction'])->name('paystack.callback');
     Route::get('/preferred-payment', [\App\Http\Controllers\v1\Payment\PreferredPaymentController::class, 'index']);
 
     /*
@@ -186,7 +163,7 @@ Route::prefix('payment')->group(function () {
     */
     Route::post('/nomba-initialize-payment', [NombaController::class, 'initializePayment'])->middleware('auth:sanctum');
     Route::get('/nomba-callback', [NombaController::class, 'nombaCallback'])->name('nomba.callback');
-    Route::post('/nomba-to-nomba-transfer', [NombaWalletTransferController::class, 'initializeWalletTransfer'])->middleware('auth:sanctum');
+    Route::post('/nomba-to-nomba-transfer', [NombaWalletTransferController::class, 'initializeWalletTransfer'])->middleware(['auth:sanctum', 'idempotency:true', 'throttle:5,1']);
 
 
     /*
@@ -194,32 +171,27 @@ Route::prefix('payment')->group(function () {
     | In-App Transfer
     |--------------------------------------------------------------------------
     */
-    Route::post('/in-app-transfer', [SecureInAppTransferController::class, 'InAppTransferNow'])->middleware(['auth:sanctum', 'idempotency:true']);
+    Route::post('/in-app-transfer', [SecureInAppTransferController::class, 'InAppTransferNow'])->middleware(['auth:sanctum', 'idempotency:true', 'throttle:5,1']);
     Route::post('/calculate-charges', [PaymentChargesController::class, 'calculateFee']);
     Route::post('/get-service-charge', [PaymentChargesController::class, 'getServiceCharge']);
-    Route::post('pay/epin/permit', [PaymentChargesController::class, 'payPermit'])->middleware(['auth:sanctum', 'idempotency:true', 'throttle:5,1']);
 
 
     /*
     |--------------------------------------------------------------------------
-    | Transfers (Bank & Nomba)
+    | Transfers (SafeHaven & Nomba)
     |--------------------------------------------------------------------------
     */
-    Route::post('/update/{id}', [SafeHavenController::class, 'updateSubAccount'])->middleware('admin.auth');
+    Route::post('/update/{id}', [SafeHavenController::class, 'updateSubAccount'])->middleware(['admin.auth', 'admin.permission:manage settings']);
     Route::middleware(['auth:sanctum'])->prefix('transfer')->group(function () {
+        # Unified Multi-Provider Transfer Routes (lazy-resolved via PaymentVendingService)
+        Route::get('/banks', [\App\Http\Controllers\v1\Payment\UnifiedTransferController::class, 'getBanks']);
+        Route::post('/resolve-account', [\App\Http\Controllers\v1\Payment\UnifiedTransferController::class, 'resolveAccount']);
+        Route::post('/bank', [\App\Http\Controllers\v1\Payment\UnifiedTransferController::class, 'transferToBank'])->middleware(['idempotency:true', 'throttle:5,1']);
 
-        # Paystack Transfer
-        Route::post('/bank', [PaystackTransferController::class, 'transferToBank'])->middleware(['idempotency:true','throttle:5,1']);
-        Route::get('/banks', [PaystackTransferController::class, 'getBanks']);
-        Route::post('/resolve-account', [PaystackTransferController::class, 'resolveAccount']);
-        Route::get('/status/{reference}', [PaystackTransferController::class, 'verifyTransferStatus']);
-
-        # You can add Nomba-specific transfer routes below if any
         Route::prefix('nomba')->group(function () {
             Route::get('/list-of-bank', [NombaController::class, 'getBanks']);
             Route::post('/resolve-account', [NombaController::class, 'resolveAccount']);
             Route::post('/transfer', [NombaTransferController::class, 'transferToBank'])->middleware(['idempotency:true','throttle:5,1']);
-
         });
 
         Route::prefix('safehaven')->group(function () {
@@ -227,18 +199,12 @@ Route::prefix('payment')->group(function () {
             Route::post('/resolve-account', [SafeHavenController::class, 'resolveAccount']);
             Route::post('/transfer', [\App\Http\Controllers\v1\Payment\SafeHavenTransferController::class, 'transferToBank'])->middleware(['idempotency:true','throttle:5,1']);
             Route::post('/delete', [SafeHavenController::class, 'deleteAccount']);
-
-
         });
 
-
-        # You can add 9PSB-specific transfer routes below if any
-        Route::prefix('9psb')->group(function () {
-            Route::get('/list-of-bank', [NinePaymentController::class, 'getBanks']);
-            Route::post('/resolve-account', [NinePaymentController::class, 'resolveAccount']);
-            Route::post('/transfer', [NinePsbTransferController::class, 'transferToBank'])->middleware(['idempotency:true','throttle:5,1']);
-            Route::post('/fund', [NinePaymentController::class, 'fundWallet']);
-
+        Route::prefix('korapay')->group(function () {
+            Route::get('/list-of-bank', [\App\Http\Controllers\v1\Payment\KoraPayController::class, 'getBanks']);
+            Route::post('/resolve-account', [\App\Http\Controllers\v1\Payment\KoraPayController::class, 'resolveAccount']);
+            Route::post('/transfer', [\App\Http\Controllers\v1\Payment\KoraPayController::class, 'transferToBank'])->middleware(['idempotency:true', 'throttle:5,1']);
         });
     });
 
@@ -249,19 +215,6 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/referral/link', [ReferralController::class, 'getReferralLink']);
     Route::get('/referral/history', [ReferralController::class, 'getReferralHistory']);
     Route::get('/referral/stats', [ReferralController::class, 'getReferralStats']);
-});
-
-
-Route::middleware(['auth:sanctum', 'tier:tier_3'])->prefix('eversend')->group(function () {
-    Route::post('/card/user', [EversendCardController::class, 'createCardUser']);
-    Route::post('/card/create', [EversendCardController::class, 'createVirtualCard']);
-    Route::get('/card/details/{card_id}', [EversendCardController::class, 'getCardId']);
-    Route::get('/card/transaction/{card_id}', [EversendCardController::class, 'getCardTransactions']);
-    Route::post('/card/fund-wallet', [EversendCardController::class, 'FundWallet'])->middleware(['throttle:5,1']);
-    Route::post('/card/withdrawal', [EversendCardController::class, 'Withdrawal']);
-    Route::post('/card/freeze', [EversendCardController::class, 'FreezeACard']);
-    Route::post('/card/unfreeze', [EversendCardController::class, 'UnFreezeACard']);
-    Route::post('/card/terminate', [EversendCardController::class, 'terminateACard']);
 });
 
 
@@ -287,33 +240,14 @@ Route::middleware(['auth:sanctum','tier:tier_2', 'strowallet.kyc.check'])->prefi
     Route::get('/usdt/exchange-rate', [StroUsdtController::class, 'getExchangeRate']);
     Route::post('/usdt/convert', [StroUsdtController::class, 'convert'])->middleware(['idempotency:true','throttle:5,1']);
     Route::post('/virtual-card/fund-usdt', [StroUsdtController::class, 'fundFromUsdt'])->middleware(['idempotency:true','throttle:5,1']);
-    Route::get('/epin/provider', [StroUsdtController::class, 'getProviders']);
-    Route::post('/epin/buy', [StroUsdtController::class, 'buy'])->middleware(['idempotency:true','throttle:5,1']);
-    Route::get('/epin/files', [StroUsdtController::class, 'getMyPdfs']);
-    Route::get('/epin/download/{filename}', [StroUsdtController::class, 'downloadByFilename']);
     Route::get('/{type}', [VirtualCardFeeController::class, 'show']);
 
-});
-
-Route::middleware(['auth:sanctum', 'tier:tier_3'])->prefix('cards')->group(function () {
-    Route::post('/create/naira-card', [CardController::class, 'createNairaCard']);
-    Route::post('/change-pin', [CardController::class, 'changePin']);
-    Route::get('/get/naira-card', [CardController::class, 'viewPhysicalCard']);
-    Route::get('/history', [CardController::class, 'viewCardHistory']);
-    Route::post('/enable-2fa', [CardController::class, 'enable2fa']);
-    Route::post('/reset-pin', [CardController::class, 'resetPin']);
-    Route::post('/create-dispute', [CardController::class, 'createDispute']);
-    Route::post('/update-status', [CardController::class, 'updateCardStatus']);
-    Route::post('/delivery', [CardController::class, 'updateAddress']);
-    Route::get('/fees', [CardController::class, 'getFees']);
 });
 
 Route::prefix('betting')->group(function () {
     Route::get('/betsites', [\App\Http\Controllers\v1\Betting\BettingVendingController::class, 'getBettingSites'])->middleware('auth:sanctum');
     Route::get('/verify-account', [\App\Http\Controllers\v1\Betting\BettingVendingController::class, 'verifyBettingAccount'])->middleware('auth:sanctum');
-    Route::post('/redbiller-fund', [\App\Http\Controllers\v1\Betting\BettingVendingController::class, 'fundBettingAccount'])->middleware(['auth:sanctum', 'throttle:5,1', 'api', 'idempotency:true']);
-    Route::match(['get', 'post'], '/verify-transaction/{reference}', [\App\Http\Controllers\v1\Betting\BettingVerificationController::class, 'verifyTransaction'])->name('betting.callback');
-
+    Route::post('/fund', [\App\Http\Controllers\v1\Betting\BettingVendingController::class, 'fundBettingAccount'])->middleware(['auth:sanctum', 'throttle:5,1', 'api', 'idempotency:true']);
 });
 
 
@@ -340,44 +274,11 @@ Route::prefix('banner')->middleware('auth:sanctum')->group(function () {
 
 });
 
-Route::middleware(['auth:sanctum'])->prefix('wakanow')->group(function () {
-    Route::post('flight/search', [FlightController::class, 'searchFlights']);
-    Route::post('flight/select', [FlightController::class, 'selectFlight']);
-    Route::post('flight/book', [FlightController::class, 'bookFlight']);
-    Route::post('flight/ticket', [FlightController::class, 'ticketFlight'])->middleware(['idempotency:true','throttle:5,1']);
-    Route::get('flight/bookings', [FlightController::class, 'bookings']);
-    Route::get('flight/bookings/{identifier}', [FlightController::class, 'bookingDetails']);
-    Route::get('flight/airports', [FlightController::class, 'airports']);
-    Route::get('flight/airports-raw', [FlightController::class, 'airportsRaw']);
-});
-
-
-Route::prefix('bulk-sms')->middleware('auth:sanctum')->group(function () {
-    Route::post('/contact', [SmsController::class, 'saveContact']);
-    Route::post('/bulk-upload', [SmsController::class, 'uploadBulkContact']);
-    Route::post('/cost', [SmsController::class, 'getCost']);
-    Route::post('/send', [SmsController::class, 'sendSMS']);
-
-});
-
 Route::prefix('giftcards')->middleware('auth:sanctum')->group(function () {
     Route::get('/', [GiftCardController::class, 'index']);
     Route::get('/{category_id}/subcategories', [GiftCardController::class, 'subCategories']);
     Route::get('/my-list', [GiftCardController::class, 'myList']);
-    Route::post('/', [GiftCardController::class, 'sell']);
-});
-
-
-Route::prefix('esim')->middleware('auth:sanctum')->group(function () {
-    Route::get('/data-plan', [EsimController::class, 'getDataPlans']);
-    Route::post('/create', [EsimController::class, 'createEsim'])->middleware(['idempotency:true','throttle:5,1']);
-    Route::post('/activate/{iccid}', [EsimController::class, 'ActivateEsim']);
-    Route::get('/profile/{iccid}', [EsimController::class, 'getICCIDProfile']);
-    Route::get('/data-usage/{iccid}', [EsimController::class, 'getDataUsage']);
-    Route::get('/countries', [EsimController::class, 'getCountries']);
-    Route::get('/my-sim', [EsimController::class, 'myEsims']);
-    Route::get('/settings', [EsimController::class, 'getEsimSettings']);
-
+    Route::post('/', [GiftCardController::class, 'sell'])->middleware(['idempotency:true', 'throttle:5,1']);
 });
 
 Route::middleware('verify.strowallet')->group(function () {
@@ -388,12 +289,9 @@ Route::middleware('verify.strowallet')->group(function () {
 });
 
 Route::post('/document/upload', [\App\Http\Controllers\v1\Upload\UploadController::class, 'documentUploads'])->middleware('auth:sanctum');
-Route::get('/test-auth', [SafeHavenController::class, 'testAuthentication'])->middleware('admin.auth');
-Route::get('/all', [UserController::class, 'allUsers'])->middleware('admin.auth');
+Route::get('/all', [UserController::class, 'allUsers'])->middleware(['admin.auth', 'admin.permission:view all users']);
 Route::get('/all-announcement', [UserController::class, 'allAnnouncement']);
 Route::post('/update-profile-image', [UploadController::class, 'updateProfileImage'])->middleware('auth:sanctum');
-Route::get('/test-artisan', [NombaController::class, 'testArtisan'])->middleware('admin.auth');
-Route::get('/e-pin/rate', [EpinRateController::class, 'pinByNetwork']);
 Route::get('/transaction/charges', [TransactionController::class, 'getTransactionFee']);
 
 
@@ -405,20 +303,10 @@ Route::middleware(['auth:sanctum'])->prefix('account/deletion')->name('api.accou
 
 Route::middleware(['auth:sanctum'])->prefix('crypto')->name('crypto.')->group(function () {
     Route::get('/providers/{id?}', [CryptoController::class, 'allProviders'])->name('providers');
-    Route::post('/sell', [CryptoController::class, 'sellCrypto'])->name('sell');
+    Route::post('/sell', [CryptoController::class, 'sellCrypto'])->name('sell')->middleware(['idempotency:true', 'throttle:5,1']);
     Route::get('/dashboard', [CryptoController::class, 'getCryptoDashboard']);
     Route::get('/transactions', [CryptoController::class, 'myCryptoTransactionHistory']);
-
-
-
     Route::get('/show/account', [CryptoSettingController::class, 'show']);
     Route::put('/update/account', [CryptoSettingController::class, 'update']);
-
 });
-
-
-
-Route::post('/migration', [\App\Http\Controllers\v1\Migration\MigrationController::class, 'replayMigration'])->middleware('admin.auth');
-Route::get('/test', [UserController::class, 'generateReferralCodesForAllUsers'])->middleware('admin.auth');
-Route::middleware(['auth:sanctum', 'throttle:15,1'])->post('/ai/assistant', [AiAssistantController::class, 'chat']);
 

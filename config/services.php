@@ -31,31 +31,14 @@ return [
         'region' => env('AWS_DEFAULT_REGION', 'us-east-1'),
     ],
 
-    'paystack'=>[
-        'base_url'=> getenv('PAYSTACK_BASE_URL'),
-        'pk'=> getenv('PAYSTACK_PK'),
-        'sk'=> getenv('PAYSTACK_SK'),
-        'call_back' => getenv('PAYSTACK_CALLBACK'),
-        'webhook_secret' => getenv('PAYSTACK_WEBHOOK_SECRET'),
-        'timeout' => 60
-    ],
-
-
     'dojah' => [
-        'base_url' => env('DOJAH_BASE_URL', 'https://your-bvn-service-url.com'),
+        'base_url' => env('DOJAH_BASE_URL', 'https://api.dojah.io'),
         'app_id' => env('DOJAH_APP_ID'),
         'secret_key' => env('DOJAH_SEC_KEY'),
+        'sec_key' => env('DOJAH_SEC_KEY'),
         'public_key' => env('DOJAH_PUB_KEY'),
+        'webhook_secret' => env('DOJAH_WEBHOOK_SECRET'),
     ],
-
-    'eversend' => [
-            'base_url' => env('EVERSEND_BASE_URL', 'https://api.eversend.co/v1'),
-            'api_key' => env('EVERSEND_API_KEY'),
-            'client_id' => env('EVERSEND_CLIENT_ID'),
-            'client_secret' => env('EVERSEND_CLIENT_SECRET'),
-            'secret_key' => env('EVERSEND_SECRET'),
-    ],
-
 
     'betting_site' => [
         'secret_key' => env('NC_SECRET_KEY'),
@@ -64,26 +47,29 @@ return [
     ],
 
     'fcm' => [
-    'key' => env('FCM_SERVER_KEY'),
+        'key'                => env('FCM_SERVER_KEY'),
+        'credentials_base64' => env('FIREBASE_CREDENTIALS_BASE64'),
+    ],
 
-        ],
+    'reloadly' => [
+        'client_id'     => env('RELOADLY_CLIENT_ID'),
+        'client_secret' => env('RELOADLY_CLIENT_SECRET'),
+    ],
 
         'nomba' => [
             'base_url' => env('NOMBA_BASE_URL'),
             'client_id' => env('NOMBA_CLIENT_ID'),
             'client_secret' => env('NOMBA_CLIENT_SECRET'),
             'account_id' => env('NOMBA_ACCOUNT_ID'),
-             'webhook_secret' => env('NOMBA_WEBHOOK_SECRET'),
-
+            'webhook_secret' => env('NOMBA_WEBHOOK_SECRET'),
         ],
 
-    'redbiller' => [
-        'base_url' => env('REDBILLER_BASEURL'),
-        'public_key' => env('REDBILLER_PUBLIC_KEY'),
-        'call_back' => env('REDBILLER_CALLBACK_URL'),
-        'private_key' => env('REDBILLER_PRIVATE_KEY'),
-        'auth_hook' => env('REDBILLER_AUTHENTICATION_HOOK'),
-
+    'korapay' => [
+        'base_url'      => env('KORAPAY_BASE_URL', 'https://api.korapay.com'),
+        'secret_key'    => env('KORAPAY_SECRET_KEY'),
+        'public_key'    => env('KORAPAY_PUBLIC_KEY'),
+        'vba_bank_code' => env('KORAPAY_VBA_BANK_CODE', '070'),
+        'timeout'       => (int) env('KORAPAY_TIMEOUT', 30),
     ],
 
     'ziropay' => [

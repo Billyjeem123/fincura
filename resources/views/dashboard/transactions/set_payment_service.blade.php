@@ -40,11 +40,8 @@
                                                 <option value="electricity">Electricity</option>
                                                 <option value="tv">TV Subscription</option>
                                                 <option value="betting">Betting</option>
-                                                <option value="sms">SMS</option>
-                                                <option value="epin_waec">Epin (Waec Service)</option>
-                                                <option value="epin_jamb">Epin (Jamb Service)</option>
-                                                <option value="recharge_card_printing">Recharge Card Printing</option>
-                                                <option value="flight">Flight Booking</option>
+                                                <option value="epin_waec">Exam PIN (WAEC Service)</option>
+                                                <option value="epin_jamb">Exam PIN (JAMB Service)</option>
                                             </select>
                                         </div>
                                         <div class="col-md-4">

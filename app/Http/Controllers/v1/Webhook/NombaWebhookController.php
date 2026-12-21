@@ -24,14 +24,12 @@ use App\Notifications\NombaPayoutRefunded;
 use App\Notifications\NombaTransferSuccessful;
 use App\Notifications\NombaVirtualAccountDepositNotification;
 use App\Services\ActivityTracker;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Validator;
-
-
+use Throwable;
 
 class NombaWebhookController extends Controller
 {
@@ -56,298 +54,678 @@ class NombaWebhookController extends Controller
     const SIGNATURE_HEADER = 'nomba-signature';
     const TIMESTAMP_HEADER = 'nomba-timestamp';
 
+    private const PROVIDER = 'nomba';
+    private const INBOX_TABLE = 'payment_webhook_events';
+    private const MAX_ATTEMPTS = 8;
+    private const SCALE = 2;
+    private const OPEN_STATES = ['pending', 'processing'];
+    private const DEBITED_STATES = ['success', 'successful'];
+    private const RETRY_LATER = 503;
+    private const SETTLED_STATES = ['processed', 'needs_review', 'dead'];
 
     public function __construct(private ActivityTracker $tracker)
     {
     }
 
-    /**
-     * Handle Nomba webhook
-     */
+    /* ================================================================== *
+     |  ENTRY POINT
+     * ================================================================== */
+
     public function nombaWebhook(Request $request): Response
     {
-        try {
-            PaymentLogger::log("Nomba webhook received", $request->all());
-
-            //  CRITICAL: Verify Nomba webhook signature FIRST
-            if (!$this->verifyNombaSignature($request)) {
-                PaymentLogger::warning('Invalid Nomba webhook signature', [
-                    'ip' => $request->ip(),
-                    'user_agent' => $request->userAgent(),
-                    'signature_header' => $request->header(self::SIGNATURE_HEADER)
-                ]);
-                return response('Unauthorized', 401);
-            }
-
-            # Validate payload structure
-            $validatedData = $this->validateWebhookPayload($request);
-            if (!$validatedData) {
-                return response('Invalid payload structure', 400);
-            }
-
-            # Check if event is supported
-            if (!in_array($validatedData['event_type'], self::SUPPORTED_EVENTS)) {
-                PaymentLogger::log('Unsupported webhook event', ['event' => $validatedData['event_type']]);
-                return response('Event not supported', 200);
-            }
-
-            # Process webhook with database transaction
-            $result = DB::transaction(fn() => $this->processWebhook($validatedData));
-
-            return response(
-                $result['message'],
-                $result['success'] ? 200 : ($result['status_code'] ?? 500)
-            );
-
-        } catch (\Exception $e) {
-            PaymentLogger::error('Webhook processing failed', [
-                'error' => $e->getMessage(),
-                'trace' => $e->getTraceAsString()
+        # 1. Authenticate BEFORE trusting or storing anything from the body
+        if (!self::verifyNombaSignature($request)) {
+            PaymentLogger::warning('Invalid Nomba webhook signature', [
+                'ip' => $request->ip(),
+                'user_agent' => $request->userAgent(),
             ]);
-            return response('Internal server error', 200);
+            return response('Unauthorized', 401);
+        }
+
+        $payload = json_decode($request->getContent(), true);
+        if (!is_array($payload)) {
+            return response('Invalid payload structure', 400);
+        }
+
+        $eventType = $payload['event_type'] ?? null;
+        $txId = data_get($payload, 'data.transaction.transactionId');
+
+        PaymentLogger::log('Nomba webhook received', ['event_type' => $eventType, 'transaction_id' => $txId]);
+
+        # 2. Ack unsupported/malformed payloads safely
+        if (!in_array($eventType, self::SUPPORTED_EVENTS, true)) {
+            PaymentLogger::log('Unsupported webhook event', ['event' => $eventType]);
+            return response('Event not supported', 200);
+        }
+
+        if (!$txId) {
+            PaymentLogger::error('Nomba webhook without transactionId', ['event' => $eventType]);
+            return response('Missing transaction id', 200);
+        }
+
+        try {
+            # 3. Durable store with unique event key (event_type + transactionId)
+            $eventId = $this->ingestEvent($eventType, "{$eventType}:{$txId}", $payload);
+
+            # 4. Process transactionally
+            $result = $this->processInboxEvent($eventId);
+
+            return response($result['status'], $result['http']);
+
+        } catch (Throwable $e) {
+            PaymentLogger::error('Nomba webhook failed before processing', ['error' => $e->getMessage()]);
+            return response('Internal server error', 500);
         }
     }
 
-    /**
-     * Get transaction reference based on event type
-     */
-    private function getTransactionReference(array $data): ?string
+    /* ================================================================== *
+     |  INBOX (Idempotency & Retries)
+     * ================================================================== */
+
+    private function ingestEvent(string $eventType, string $eventKey, array $payload): int
     {
-        return match ($data['event_type']) {
-            'payment_success' => $data['data']['order']['orderReference']
-                ?? $data['data']['transaction']['merchantTxRef']
-                ?? $data['data']['transaction']['merchantTxRef']
-                ?? $data['data']['transaction']['transactionId'] ?? null,
-            'payout_success' => $data['data']['transaction']['merchantTxRef']
-                ?? $data['data']['transaction']['transactionId']
-                ?? null,
-            default => $data['data']['transaction']['transactionId']
-                ?? $data['data']['transaction']['merchantTxRef']
-        };
-    }
-
-    /**
-     * Get order ID based on event type
-     */
-    private function getOrderId(array $data): ?string
-    {
-        return match ($data['event_type']) {
-            'payment_success' => $data['data']['order']['orderId']
-                ?? $data['data']['transaction']['transactionId']  // ✅ Fallback for VA transfers
-                ?? null,
-
-            'payout_success', 'payout_refund' => $data['data']['transaction']['transactionId'] ?? null,
-            default => $data['data']['order']['orderId']
-                ?? $data['data']['transaction']['transactionId']
-                ?? $data['data']['id']
-                ?? null
-        };
-    }
-
-
-    /**
-     * Get transaction amount from payload
-     */
-    private function getTransactionAmount(array $data): float
-    {
-        return $data['data']['transaction']['transactionAmount'] ??
-             $data['data']['order']['amount']
-            ?? 0;
-    }
-
-    /**
-     * Get currency from payload
-     */
-    private function getCurrency(array $data): string
-    {
-        return $data['data']['order']['currency']
-            ?? $data['data']['order']['cardCurrency']
-            ?? 'NGN';
-    }
-
-    /**
-     * Get payment method from payload
-     */
-    private function getPaymentMethod(array $data): ?string
-    {
-        if (isset($data['data']['order']['paymentMethod'])) {
-            return $data['data']['order']['paymentMethod'];
-        }
-
-        # Handle different transaction types when no order object exists
-        if (isset($data['data']['transaction']['type'])) {
-            return match ($data['data']['transaction']['type']) {
-                'vact_transfer' => 'virtual_account',
-                'transfer' => 'bank_transfer',
-                'online_checkout' => 'card_payment',
-                default => $data['data']['transaction']['type']
-            };
-        }
-
-        return $data['event_type'] === 'payout_success' ? 'bank_transfer' : null;
-    }
-
-    /**
-     * Validate webhook payload structure
-     */
-
-
-    private function validateWebhookPayload(Request $request): ?array
-    {
-        $input = json_decode(json_encode($request->all()), true);
-
-        PaymentLogger::log('Received webhook payload', [
-            'event_type' => $input['event_type'] ?? 'unknown',
-            'raw' => $input
+        DB::table(self::INBOX_TABLE)->insertOrIgnore([
+            'provider' => self::PROVIDER,
+            'event_key' => $eventKey,
+            'event_type' => $eventType,
+            'reference' => $this->getTransactionReference($payload),
+            'request_id' => $payload['requestId'] ?? null,
+            'payload' => json_encode($payload),
+            'status' => 'received',
+            'attempts' => 0,
+            'created_at' => now(),
+            'updated_at' => now(),
         ]);
 
-        return $input;
+        return (int)DB::table(self::INBOX_TABLE)
+            ->where('provider', self::PROVIDER)
+            ->where('event_key', $eventKey)
+            ->value('id');
     }
 
-
-    /**
-     * Process webhook based on event type
-     */
-    private function processWebhook(array $data): array
+    private function processInboxEvent(int $eventId): array
     {
-        $reference = $this->getTransactionReference($data);
-        $event = $data['event_type'];
+        try {
+            $work = DB::transaction(function () use ($eventId) {
+                $row = DB::table(self::INBOX_TABLE)->where('id', $eventId)->lockForUpdate()->first();
 
-        if (!$reference) {
-            PaymentLogger::log('No reference found in webhook payload', ['event' => $event]);
-            return ['success' => false, 'message' => 'No transaction reference found', 'status_code' => 400];
-        }
+                if (!$row) {
+                    throw new \RuntimeException("Webhook inbox row {$eventId} not found");
+                }
 
-        # Check for idempotency
-        if ($this->isAlreadyProcessed($reference)) {
-            PaymentLogger::log('Webhook already processed', ['reference' => $reference, 'event' => $event]);
-            return ['success' => true, 'message' => 'Already processed'];
-        }
+                if (in_array($row->status, self::SETTLED_STATES, true)) {
+                    return ['status' => 'duplicate_ignored', '_settled' => true];
+                }
 
-        # Try to find existing transaction
-        $transaction = $this->findExistingTransaction($reference);
+                $payload = json_decode($row->payload, true) ?: [];
+                $work = $this->routeEvent($row->event_type, $payload);
+                $review = ($work['status'] ?? '') === 'manual_review_required';
 
-        # Handle virtual account funding if no transaction found
-        if (!$transaction && $this->isVirtualAccountFunding($data)) {
-            return $this->handleVirtualAccountFunding($data);
-        }
-
-        # Process existing transaction
-        if ($transaction) {
-            return $this->processExistingTransaction($transaction, $data);
-        }
-
-        PaymentLogger::log('No matching transaction found', ['reference' => $reference, 'event' => $event]);
-        return ['success' => false, 'message' => 'Transaction not found', 'status_code' => 404];
-    }
-
-        /**
-         * Check if webhook has already been processed
-         */
-        private function isAlreadyProcessed(string $reference): bool
-        {
-            return NombaTransaction::where('reference', $reference)
-                ->where('status', 'success')
-                ->exists();
-        }
-
-    /**
-     * Find existing transaction by reference
-     */
-    private function findExistingTransaction(string $reference): ?TransactionLog
-    {
-        return TransactionLog::where('transaction_reference', $reference)
-            ->where('provider', 'nomba')
-            ->first();
-    }
-
-    /**
-     * Check if this is virtual account funding
-     */
-    private function isVirtualAccountFunding(array $data): bool
-    {
-        return $data['event_type'] === 'payment_success' && (
-                #  Traditional virtual account funding (has order object)
-                (isset($data['data']['order']['paymentMethod'])
-                    && $data['data']['order']['paymentMethod'] === 'card_payment')
-                ||
-                #  New virtual account transfer (no order object, check transaction type)
-                (isset($data['data']['transaction']['type'])
-                    && $data['data']['transaction']['type'] === 'vact_transfer'
-                    && !isset($data['data']['order']))
-            );
-    }
-
-    /**
-     * Handle virtual account funding
-     */
-    private function handleVirtualAccountFunding(array $data): array
-    {
-        $customerEmail = $data['data']['order']['customerEmail'] ?? null;
-        $amount = $this->getTransactionAmount($data);
-        $reference = $this->getTransactionReference($data);
-        $user = null;
-
-        $feeCalculation = $this->calculateTransactionFee('nomba', 'deposit', $amount);
-
-        if (!$customerEmail && isset($data['data']['transaction']['aliasAccountNumber'])) {
-            # Find user by virtual account number
-            $receiver = $data['data']['transaction']['aliasAccountNumber'];
-            $toReceive = VirtualAccount::where('account_number', $receiver)->first();
-
-            if (!$toReceive) {
-                PaymentLogger::log('Virtual account transfer without identification - user identification needed', [
-                    'receiver' => $receiver,
-                    'reference' => $reference,
-                    'transaction_type' => $data['data']['transaction']['type']
+                DB::table(self::INBOX_TABLE)->where('id', $eventId)->update([
+                    'status' => $review ? 'needs_review' : 'processed',
+                    'result' => $work['status'] ?? 'success',
+                    'attempts' => DB::raw('attempts + 1'),
+                    'last_error' => null,
+                    'next_retry_at' => null,
+                    'last_attempt_at' => now(),
+                    'processed_at' => now(),
+                    'updated_at' => now(),
                 ]);
-                return ['success' => false, 'message' => 'User identification required', 'status_code' => 404];
+
+                return $work;
+            }, 3);
+
+        } catch (Throwable $e) {
+            return $this->recordInboxFailure($eventId, $e);
+        }
+
+        if (!empty($work['_settled'])) {
+            return ['http' => 200, 'status' => 'duplicate_ignored'];
+        }
+
+        # Execute side effects strictly post-commit
+        if (isset($work['after']) && is_callable($work['after'])) {
+            try {
+                ($work['after'])();
+            } catch (Throwable $e) {
+                PaymentLogger::error('Nomba post-commit side effect failed', [
+                    'event_id' => $eventId,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+
+        return ['http' => 200, 'status' => (string)($work['status'] ?? 'success')];
+    }
+
+    private function recordInboxFailure(int $eventId, Throwable $e): array
+    {
+        $attempts = (int)DB::table(self::INBOX_TABLE)->where('id', $eventId)->value('attempts') + 1;
+        $dead = $attempts >= self::MAX_ATTEMPTS;
+
+        DB::table(self::INBOX_TABLE)->where('id', $eventId)->update([
+            'status' => $dead ? 'dead' : 'failed',
+            'attempts' => $attempts,
+            'last_error' => mb_substr(get_class($e) . ': ' . $e->getMessage(), 0, 500),
+            'last_attempt_at' => now(),
+            'next_retry_at' => $dead ? null : now()->addSeconds(min(30 * (2 ** $attempts), 3600)),
+            'updated_at' => now(),
+        ]);
+
+        PaymentLogger::error($dead ? 'Nomba webhook event DEAD' : 'Nomba webhook event failed, will retry', [
+            'event_id' => $eventId,
+            'attempts' => $attempts,
+            'error' => $e->getMessage(),
+        ]);
+
+        return [
+            'http' => $e->getCode() === self::RETRY_LATER ? 503 : 500,
+            'status' => $dead ? 'dead' : 'retry_later',
+        ];
+    }
+
+    public function reprocessStuck(int $limit = 200): int
+    {
+        $rows = DB::table(self::INBOX_TABLE)
+            ->where('provider', self::PROVIDER)
+            ->whereIn('status', ['received', 'failed'])
+            ->where(fn($q) => $q->whereNull('next_retry_at')->orWhere('next_retry_at', '<=', now()))
+            ->where('updated_at', '<', now()->subMinute())
+            ->orderBy('id')
+            ->limit($limit)
+            ->pluck('id');
+
+        foreach ($rows as $id) {
+            $this->processInboxEvent((int)$id);
+        }
+
+        $stuck = DB::table(self::INBOX_TABLE)
+            ->where('provider', self::PROVIDER)
+            ->whereIn('status', ['needs_review', 'dead'])
+            ->whereNull('alerted_at')
+            ->get();
+
+        foreach ($stuck as $row) {
+            PaymentLogger::error('Nomba webhook needs attention', [
+                'event_id' => $row->id, 'type' => $row->event_type, 'reference' => $row->reference,
+                'status' => $row->status, 'result' => $row->result, 'error' => $row->last_error,
+            ]);
+            DB::table(self::INBOX_TABLE)->where('id', $row->id)->update(['alerted_at' => now()]);
+        }
+
+        return $rows->count();
+    }
+
+    public function replayEvent(int $eventId): array
+    {
+        $canReplay = DB::transaction(function () use ($eventId) {
+            $row = DB::table(self::INBOX_TABLE)
+                ->where('id', $eventId)
+                ->where('provider', self::PROVIDER)
+                ->lockForUpdate()
+                ->first();
+
+            if (!$row) {
+                return false;
             }
 
-            $user = $toReceive->user;
+            // Never replay an already processed event (prevents double credits / duplicate payouts)
+            if ($row->status === 'processed') {
+                return 'processed';
+            }
 
+            DB::table(self::INBOX_TABLE)->where('id', $eventId)->update([
+                'status'        => 'failed',
+                'attempts'      => 0,
+                'next_retry_at' => null,
+                'alerted_at'    => null,
+                'updated_at'    => now(),
+            ]);
+
+            return true;
+        });
+
+        if ($canReplay === 'processed') {
+            return ['http' => 200, 'status' => 'duplicate_ignored'];
+        }
+
+        if (!$canReplay) {
+            return ['http' => 404, 'status' => 'not_found'];
+        }
+
+        return $this->processInboxEvent($eventId);
+    }
+
+    /* ================================================================== *
+     |  ROUTING (Includes Reference Validation & Strict Signature Guards)
+     * ================================================================== */
+
+
+    private function routeEvent(string $eventType, array $data): array
+    {
+        $reference = $this->getTransactionReference($data);
+
+        if (!$reference) {
+            PaymentLogger::log('No reference found in webhook payload', ['event' => $eventType]);
+            return ['status' => 'ignored_invalid_payload'];
+        }
+
+        # 🔒 SECURE REFERENCE LOOKUP & CROSS-VERIFICATION
+        $signedTxId  = $data['data']['transaction']['transactionId'] ?? null;
+        $orderRef    = $data['data']['order']['orderReference'] ?? null;
+        $merchantRef = $data['data']['transaction']['merchantTxRef'] ?? null;
+
+        // 1. Locate local record using candidate references across transaction_logs
+        $txnId = TransactionLog::whereIn('transaction_reference', array_filter([$orderRef, $merchantRef]))
+            ->where('provider', self::PROVIDER)
+            ->value('id');
+
+        // Fallback: Check nomba_transactions if signedTxId is provided
+        if (!$txnId && $signedTxId) {
+            $nombaRef = NombaTransaction::where('order_id', $signedTxId)
+                ->orWhere('transaction_id', $signedTxId)
+                ->value('merchant_tx_ref');
+
+            if ($nombaRef) {
+                $txnId = TransactionLog::where('transaction_reference', $nombaRef)
+                    ->where('provider', self::PROVIDER)
+                    ->value('id');
+            }
+        }
+
+        $transaction = $txnId ? TransactionLog::whereKey($txnId)->lockForUpdate()->first() : null;
+
+        if (!$transaction) {
+            if ($eventType === 'payment_success' && $this::isVirtualAccountFunding($data)) {
+                return $this->handleVirtualAccountFunding($data, $reference);
+            }
+
+            throw new \RuntimeException("Nomba {$eventType}: no local transaction for {$reference} yet", self::RETRY_LATER);
+        }
+
+        // 2. Cross-verify using NombaTransaction mapping table on forward events.
+        //    Refund/reversal events may legitimately carry a new Nomba refund/reversal transactionId
+        //    while referencing the original merchantTxRef / orderReference.
+        if ($signedTxId && !in_array($eventType, ['payout_refund', 'payment_reversal'], true)) {
+            $storedNombaId = NombaTransaction::where('reference', $transaction->transaction_reference)->value('order_id');
+
+            if ($storedNombaId && $storedNombaId !== 'null' && $storedNombaId !== $signedTxId) {
+                PaymentLogger::error('Mismatch between signed transactionId and local record', [
+                    'local_id'           => $transaction->id,
+                    'stored_provider_id' => $storedNombaId,
+                    'webhook_signed_id'  => $signedTxId,
+                ]);
+                return ['status' => 'manual_review_required'];
+            }
+        }
+
+        return match ($eventType) {
+            'payment_success'  => $this->handlePaymentSuccess($transaction, $data),
+            'payment_failed'   => $this->handlePaymentFailed($transaction, $data),
+            'payment_reversal' => $this->handlePaymentReversal($transaction, $data),
+            'payout_success'   => $this->handlePayoutSuccess($transaction, $data),
+            'payout_failed'    => $this->handlePayoutFailed($transaction, $data),
+            'payout_refund'    => $this->handlePayoutRefund($transaction, $data),
+            default            => ['status' => 'ignored_unsupported_event'],
+        };
+    }
+
+    /* ================================================================== *
+     |  COLLECTIONS (Money IN)
+     * ================================================================== */
+
+    private function handlePaymentSuccess(TransactionLog $txn, array $data): array
+    {
+        if ($txn->status === 'successful') {
+            return ['status' => 'duplicate_ignored'];
+        }
+
+        if (!in_array($txn->status, [...self::OPEN_STATES, 'failed'], true)) {
+            return ['status' => 'stale_ignored'];
+        }
+
+        $amount = $this->dec($this->getTransactionAmount($data));
+
+        if (bccomp($amount, $this->dec($txn->amount), self::SCALE) !== 0) {
+            PaymentLogger::error('Nomba payment_success amount differs from recorded amount', [
+                'transaction_id' => $txn->id, 'recorded' => $txn->amount, 'webhook' => $amount,
+            ]);
+            return ['status' => 'manual_review_required'];
+        }
+
+        if ($txn->type === 'credit') {
+            $wallet = $this->lockWallet($txn->wallet_id);
+            if (!$wallet) {
+                throw new \RuntimeException("Wallet missing for transaction {$txn->id}", self::RETRY_LATER);
+            }
+
+            [$old, $new] = $this->applyDelta($wallet, $amount);
+            $txn->amount_before = $old;
+            $txn->amount_after = $new;
+        }
+
+        $txn->status = 'successful';
+        $txn->provider_response = ($data);
+        $txn->save();
+
+        $this->syncNombaTransaction($txn, $data, 'success');
+        $this->processFeeTransaction($txn, $this->calculateTransactionFee('nomba', 'deposit', $amount), 'nomba');
+
+        return [
+            'status' => 'success',
+            'after' => function () use ($txn, $data, $amount) {
+                $this->sendNotifications($txn->user, $txn, $data, 'wallet_funding_completed');
+                $this->sendPushNotification(
+                    $txn->user,
+                    'Transaction Notification',
+                    "Your account has been credited with ₦" . number_format((float)$amount, 2)
+                );
+            },
+        ];
+    }
+
+    private function handlePaymentFailed(TransactionLog $txn, array $data): array
+    {
+        if ($txn->status === 'failed') {
+            return ['status' => 'duplicate_ignored'];
+        }
+
+        if (!in_array($txn->status, self::OPEN_STATES, true)) {
+            return ['status' => 'stale_ignored'];
+        }
+
+        $txn->update([
+            'status' => 'failed',
+            'provider_response' => ($data),
+        ]);
+        $this->syncNombaTransaction($txn, $data, 'failed');
+
+        return [
+            'status' => 'success',
+            'after' => function () use ($txn, $data) {
+                $this->sendNotifications($txn->user, $txn, $data, 'payment_failed');
+                $this->sendPushNotification(
+                    $txn->user,
+                    'Transaction Failed',
+                    "Your payment of ₦" . number_format((float)$txn->amount, 2) . " could not be processed"
+                );
+            },
+        ];
+    }
+
+    private function handlePaymentReversal(TransactionLog $txn, array $data): array
+    {
+        if ($txn->status === 'reversed') {
+            return ['status' => 'duplicate_ignored'];
+        }
+        if ($txn->status === 'refunded') {
+            return ['status' => 'stale_ignored'];
+        }
+
+        $amount = $this->dec($this->getTransactionAmount($data));
+
+        if ($txn->status === 'successful' && $txn->type === 'credit') {
+            $recorded = $this->dec($txn->amount);
+
+            if (bccomp($amount, $recorded, self::SCALE) !== 0) {
+                return ['status' => 'manual_review_required'];
+            }
+
+            $wallet = $this->lockWallet($txn->wallet_id);
+            if (!$wallet) {
+                throw new \RuntimeException("Wallet missing for reversal on transaction {$txn->id}", self::RETRY_LATER);
+            }
+
+            if (bccomp($this->dec($wallet->amount), $recorded, self::SCALE) < 0) {
+                PaymentLogger::error('Insufficient balance for reversal', [
+                    'transaction_id' => $txn->id,
+                    'wallet_balance' => $wallet->amount,
+                    'reversal_amount' => $recorded,
+                ]);
+                return ['status' => 'manual_review_required'];
+            }
+
+            [$old, $new] = $this->applyDelta($wallet, '-' . $recorded);
+            $this->recordAdjustment($txn, $wallet, 'debit', 'payment_reversal', $recorded, $old, $new, 'reversed payment');
+        }
+
+        $txn->update([
+            'status' => 'reversed',
+            'provider_response' => ($data),
+        ]);
+        $this->syncNombaTransaction($txn, $data, 'reversed');
+
+        return [
+            'status' => 'success',
+            'after' => function () use ($txn, $data, $amount) {
+                $this->sendNotifications($txn->user, $txn, $data, 'payment_reversed');
+                $this->sendPushNotification(
+                    $txn->user,
+                    'Payment Reversed',
+                    "Your payment of ₦" . number_format((float)$amount, 2) . " has been reversed"
+                );
+            },
+        ];
+    }
+
+    /* ================================================================== *
+     |  PAYOUTS (Money OUT)
+     * ================================================================== */
+
+    private function handlePayoutSuccess(TransactionLog $txn, array $data): array
+    {
+        if (in_array($txn->status, self::DEBITED_STATES, true)) {
+            return ['status' => 'duplicate_ignored'];
+        }
+        if ($txn->status === 'refunded') {
+            return ['status' => 'stale_ignored'];
+        }
+        if (!empty($this->payloadOf($txn)['lock_released'])) {
+            PaymentLogger::error('Nomba payout_success arrived after lock was already released', [
+                'transaction_id' => $txn->id,
+                'reference'      => $txn->transaction_reference,
+            ]);
+            return ['status' => 'manual_review_required'];
+        }
+
+        if ($txn->type === 'debit') {
+            $wallet = $this->lockWallet($txn->wallet_id);
+            if (!$wallet) {
+                throw new \RuntimeException("Wallet missing for payout settlement on transaction {$txn->id}", self::RETRY_LATER);
+            }
+
+            $total = $this->payoutTotal($txn);
+            $amount = $this->dec($txn->amount);
+            $fee = bcsub($total, $amount, self::SCALE);
+
+            [$old, $new] = $this->settleLockedDebit($wallet, $total);
+
+            $txn->amount_before = $old;
+            $txn->amount_after = bcsub($old, $amount, self::SCALE);
+        }
+
+        $txn->status = 'successful';
+        $txn->provider_response = ($data);
+        $txn->save();
+        $this->syncNombaTransaction($txn, $data, 'success');
+
+        if (isset($fee) && bccomp($fee, '0', self::SCALE) > 0) {
+            $this->createCompletedFeeTransaction(
+                $txn->user,
+                $txn,
+                $fee,
+                'fee:' . $txn->transaction_reference,
+                ['success' => true, 'fee' => $fee, 'fee_percentage' => 0, 'fee_type' => 'flat'],
+                'nomba',
+                $txn->amount_after,
+                $new
+            );
+        }
+
+        return [
+            'status' => 'success',
+            'after' => function () use ($txn, $data) {
+                $this->sendNotifications($txn->user, $txn, $data, 'external_bank_transfer_completed');
+
+                $amount = number_format((float)$txn->amount, 2);
+                $recipient = $data['data']['customer']['recipientName'] ?? 'recipient';
+                $this->sendPushNotification(
+                    $txn->user,
+                    'Transaction Notification',
+                    "₦{$amount} successfully sent to {$recipient}"
+                );
+            },
+        ];
+    }
+
+    private function handlePayoutFailed(TransactionLog $txn, array $data): array
+    {
+        if ($txn->status === 'failed') {
+            return ['status' => 'duplicate_ignored'];
+        }
+        if (!in_array($txn->status, self::OPEN_STATES, true)) {
+            return ['status' => 'stale_ignored'];
+        }
+
+        $txn->update([
+            'status' => 'failed',
+            'provider_response' => ($data),
+            'reason' => $data['data']['transaction']['failureReason'] ?? 'Payout failed',
+        ]);
+        $this->syncNombaTransaction($txn, $data, 'failed');
+
+        return [
+            'status' => 'success',
+            'after' => function () use ($txn, $data) {
+                $this->sendNotifications($txn->user, $txn, $data, 'payout_failed');
+                $this->sendPushNotification(
+                    $txn->user,
+                    'Transfer Failed',
+                    "Your transfer of ₦" . number_format((float)$txn->amount, 2) . " could not be processed. Your refund is being processed."
+                );
+            },
+        ];
+    }
+
+    private function handlePayoutRefund(TransactionLog $txn, array $data): array
+    {
+        if ($txn->status === 'refunded') {
+            return ['status' => 'duplicate_ignored'];
+        }
+
+        if ($txn->type !== 'debit') {
+            return ['status' => 'manual_review_required'];
+        }
+
+        if (!empty($this->payloadOf($txn)['lock_released'])) {
+            return ['status' => 'manual_review_required'];
+        }
+
+        $refund = $this->payoutTotal($txn);
+
+        if (bccomp($this->dec($this->getTransactionAmount($data)), $this->dec($txn->amount), self::SCALE) !== 0) {
+            PaymentLogger::error('Nomba payout_refund amount differs from recorded amount', [
+                'transaction_id' => $txn->id,
+                'recorded' => $txn->amount,
+                'webhook' => $this->getTransactionAmount($data),
+            ]);
+            return ['status' => 'manual_review_required'];
+        }
+
+        $wallet = $this->lockWallet($txn->wallet_id);
+        if (!$wallet) {
+            throw new \RuntimeException("Wallet missing for payout refund on transaction {$txn->id}", self::RETRY_LATER);
+        }
+
+        if (in_array($txn->status, self::DEBITED_STATES, true)) {
+            [$old, $new] = $this->applyDelta($wallet, $refund);
+            $this->recordAdjustment($txn, $wallet, 'credit', 'payout_refund', $refund, $old, $new, 'payout refund');
         } else {
+            $this->releaseLock($wallet, $refund);
+        }
+
+        $txn->update([
+            'status' => 'refunded',
+            'provider_response' => ($data),
+            'reason' => $data['data']['transaction']['refundReason'] ?? 'Payout refunded',
+        ]);
+        $this->syncNombaTransaction($txn, $data, 'refunded');
+
+        return [
+            'status' => 'success',
+            'after' => function () use ($txn, $data, $refund) {
+                $this->sendNotifications($txn->user, $txn, $data, 'payout_refunded');
+                $this->sendPushNotification(
+                    $txn->user,
+                    'Transfer Refunded',
+                    "Your transfer of ₦" . number_format((float)$refund, 2) . " has been refunded to your wallet"
+                );
+            },
+        ];
+    }
+
+    /* ================================================================== *
+     |  VIRTUAL ACCOUNT FUNDING
+     * ================================================================== */
+
+    private function handleVirtualAccountFunding(array $data, string $reference): array
+    {
+        $amount = $this->dec($this->getTransactionAmount($data));
+        if (bccomp($amount, '0', self::SCALE) <= 0) {
+            return ['status' => 'ignored_invalid_payload'];
+        }
+
+        $vaReference = (string) ($data['data']['transaction']['transactionId'] ?? $reference);
+
+        // Secondary pessimistic deduplication guard on transaction_logs (independent of inbox table)
+        $existingVaTx = TransactionLog::where('provider', self::PROVIDER)
+            ->where('transaction_reference', $vaReference)
+            ->lockForUpdate()
+            ->first();
+
+        if ($existingVaTx) {
+            PaymentLogger::log('Nomba virtual account deposit ignored: already credited in transaction_logs', [
+                'reference'      => $vaReference,
+                'transaction_id' => $existingVaTx->id,
+            ]);
+            return ['status' => 'duplicate_ignored'];
+        }
+
+        $customerEmail = $data['data']['order']['customerEmail'] ?? null;
+        $alias = $data['data']['transaction']['aliasAccountNumber'] ?? null;
+        $user = null;
+
+        if (!$customerEmail && $alias) {
+            $user = VirtualAccount::where('account_number', $alias)->first()?->user;
+        } elseif ($customerEmail) {
             $user = User::where('email', $customerEmail)->first();
         }
 
         if (!$user || !$user->wallet) {
-            PaymentLogger::log('User or wallet not found for virtual account funding', [
+            PaymentLogger::error('Nomba virtual account deposit cannot be attributed to a user/wallet', [
+                'alias' => $alias,
                 'customer_email' => $customerEmail,
-                'reference' => $reference
+                'reference' => $vaReference,
+                'amount' => $amount,
             ]);
-            return ['success' => false, 'message' => 'User or wallet not found', 'status_code' => 404];
+            return ['status' => 'manual_review_required'];
         }
 
-        $lockKey = "nomba_virtual_funding_{$reference}";
+        $wallet = $this->lockWallet($user->wallet->id);
+        $user->setRelation('wallet', $wallet);
 
-        return Cache::lock($lockKey, 60)->block(10, function () use ($data, $reference, $amount, $user, $feeCalculation, $customerEmail) {
+        $feeCalculation = $this->calculateTransactionFee('nomba', 'deposit', $amount);
+        $tierCheck = $this->checkWalletTierLimit($user, $amount);
 
-            # Prevent duplicate funding for the same reference
-            $exists = TransactionLog::where('transaction_reference', $reference)
-                ->where('provider', 'nomba')
-                ->exists();
+        try {
+            [$old, $new] = $this->applyDelta($wallet, $amount);
 
-            if ($exists) {
-                PaymentLogger::log('Virtual account funding already processed, skipping', [
-                    'reference' => $reference,
-                    'user_id' => $user->id
-                ]);
-                return ['success' => true, 'message' => 'Virtual account funding already processed'];
-            }
-
-            # Check wallet tier limit before processing (for logging purposes only)
-            $tierCheck = $this->checkWalletTierLimit($user, $amount);
-
-            $wallet = $user->wallet;
-            $oldBalance = $wallet->amount;
-
-            # Create transaction record
             $transaction = TransactionLog::create([
                 'user_id' => $user->id,
                 'wallet_id' => $wallet->id,
                 'amount' => $amount,
-                'amount_before' => $oldBalance,
-                'amount_after' => $oldBalance + $amount,
+                'amount_before' => $old,
+                'amount_after' => $new,
                 'currency' => $this->getCurrency($data),
                 'description' => 'Received from ' . ($data['data']['customer']['senderName'] ?? 'External source'),
                 'status' => 'successful',
@@ -358,232 +736,295 @@ class NombaWebhookController extends Controller
                 'payable_type' => 'App\\Models\\Wallet',
                 'payable_id' => $wallet->id,
                 'provider' => 'nomba',
-                'image' => Utility::getBankLogoByCode($data['data']['customer']['bankCode']),
-                'transaction_reference' => $reference,
+                'image' => Utility::getBankLogoByCode($data['data']['customer']['bankCode'] ?? null),
+                'transaction_reference' => $vaReference,
                 'channel' => $this->getPaymentMethod($data),
-                'paid_at' => now(),
-                'provider_response' => json_encode([
+                'provider_response' => ([
                     'data' => $data,
-                    'tier_check_result' => $tierCheck
-                ])
+                    'tier_check_result' => $tierCheck,
+                ]),
             ]);
+        } catch (UniqueConstraintViolationException $e) {
+            return ['status' => 'duplicate_ignored'];
+        }
 
-            $this->createNombaTransaction($transaction, $data);
+        $this->createNombaTransaction($transaction, $data);
 
-            $wallet->increment('amount', $amount);
+        $wallet->refresh();
+        $postCreditTierCheck = $this->checkWalletTierLimit($user, 0);
 
-            $postCreditTierCheck = $this->checkWalletTierLimit($user, 0);
+        PaymentLogger::log('Virtual account funded successfully', [
+            'transaction_id' => $transaction->id,
+            'user_id' => $user->id,
+            'amount' => $amount,
+            'pre_credit_tier_check' => $tierCheck,
+            'post_credit_tier_check' => $postCreditTierCheck,
+        ]);
 
-            PaymentLogger::log('Virtual account funded successfully', [
-                'transaction_id' => $transaction->id,
-                'user_id' => $user->id,
-                'amount' => $amount,
-                'pre_credit_tier_check' => $tierCheck,
-                'post_credit_tier_check' => $postCreditTierCheck
-            ]);
+        $this->processFeeTransaction($transaction, $feeCalculation, 'nomba');
 
-            $this->processFeeTransaction($transaction, $feeCalculation, 'nomba');
+        if (Settings::get('referral_status', 'inactive') === 'active') {
+            $this->processReferralReward($user, $transaction, (float)$amount);
+        }
 
-            $sender = $data['data']['customer']['senderName'] ?? $data['data']['customer']['billerId'] ?? 'Someone';
+        $sender = $data['data']['customer']['senderName'] ?? $data['data']['customer']['billerId'] ?? 'Someone';
 
-            $isActivated = Settings::get('referral_status', 'inactive');
-            if ($isActivated === 'active') {
-                $this->processReferralReward($user, $transaction, $amount);
-            }
-
-            $this->sendNotifications($user, $transaction, $data, 'virtual_account_funding_completed');
-
-            $this->sendPushNotification(
-                $user,
-                'Transaction Notification',
-                "{$sender} just sent you ₦" . number_format($amount, 2)
-            );
-
-            return ['success' => true, 'message' => 'Virtual account funded successfully'];
-        });
+        return [
+            'status' => 'success',
+            'after' => function () use ($user, $transaction, $data, $sender, $amount) {
+                $this->sendNotifications($user, $transaction, $data, 'virtual_account_funding_completed');
+                $this->sendPushNotification(
+                    $user,
+                    'Transaction Notification',
+                    "{$sender} just sent you ₦" . number_format((float)$amount, 2)
+                );
+            },
+        ];
     }
 
-    /**
-     * Process existing transaction based on webhook event
-     */
-    private function processExistingTransaction(TransactionLog $transaction, array $data): array
-    {
-        $nombaTransaction = $this->findOrCreateNombaTransaction($transaction, $data);
+    /* ================================================================== *
+     |  MONEY + RECORD HELPERS
+     * ================================================================== */
 
-        return match ($data['event_type']) {
-            'payment_success' => $this->handlePaymentSuccess($transaction, $nombaTransaction, $data),
-            'payout_success' => $this->handlePayoutSuccess($transaction, $nombaTransaction, $data),
-            'payment_failed' => $this->handlePaymentFailed($transaction, $nombaTransaction, $data),
-            'payment_reversal' => $this->handlePaymentReversal($transaction, $nombaTransaction, $data),
-            'payout_failed' => $this->handlePayoutFailed($transaction, $nombaTransaction, $data),
-            'payout_refund' => $this->handlePayoutRefund($transaction, $nombaTransaction, $data),
-            default => ['success' => false, 'message' => 'Unhandled event', 'status_code' => 400]
+    private function lockWallet($walletId): ?Wallet
+    {
+        return $walletId ? Wallet::where('id', $walletId)->lockForUpdate()->first() : null;
+    }
+
+    private function applyDelta(Wallet $wallet, string $delta): array
+    {
+        $old = $this->dec(Wallet::where('id', $wallet->id)->lockForUpdate()->value('amount'));
+        Wallet::where('id', $wallet->id)->increment('amount', $delta);
+        $new = $this->dec(Wallet::where('id', $wallet->id)->lockForUpdate()->value('amount'));
+
+        return [$old, $new];
+    }
+
+    private function settleLockedDebit(Wallet $wallet, string $total): array
+    {
+        $old = $this->dec(Wallet::where('id', $wallet->id)->lockForUpdate()->value('amount'));
+
+        $affected = DB::update(
+            'UPDATE wallets SET amount = amount - ?, locked_amount = locked_amount - ?, updated_at = ? WHERE id = ? AND amount >= ? AND locked_amount >= ?',
+            [$total, $total, now(), $wallet->id, $total, $total]
+        );
+
+        if ($affected === 0) {
+            throw new \RuntimeException("Inconsistent wallet state: cannot settle {$total} for wallet {$wallet->id}");
+        }
+
+        $new = $this->dec(Wallet::where('id', $wallet->id)->lockForUpdate()->value('amount'));
+
+        return [$old, $new];
+    }
+
+    private function releaseLock(Wallet $wallet, string $total): void
+    {
+        $affected = Wallet::where('id', $wallet->id)
+            ->where('locked_amount', '>=', $total)
+            ->decrement('locked_amount', $total);
+
+        if ($affected === 0) {
+            throw new \RuntimeException("Inconsistent wallet state: cannot release {$total} lock for wallet {$wallet->id}");
+        }
+    }
+
+    private function payoutTotal(TransactionLog $txn): string
+    {
+        return $this->dec($this->payloadOf($txn)['total'] ?? $txn->amount);
+    }
+
+    private function payloadOf(TransactionLog $txn): array
+    {
+        $payload = $txn->payload;
+
+        return is_array($payload) ? $payload : (json_decode((string)$payload, true) ?: []);
+    }
+
+    private function dec(mixed $v): string
+    {
+        if ($v === null || $v === '') {
+            return '0.00';
+        }
+        if (is_int($v) || is_float($v)) {
+            $v = number_format((float)$v, self::SCALE, '.', '');
+        }
+        $v = (string)$v;
+
+        return preg_match('/^-?\d+(\.\d+)?$/', $v) ? bcadd($v, '0', self::SCALE) : '0.00';
+    }
+
+    private function paidAt(array $data): Carbon
+    {
+        $time = data_get($data, 'data.transaction.time');
+        return $time ? Carbon::parse($time) : now();
+    }
+
+    private function recordAdjustment(
+        TransactionLog $original,
+        Wallet         $wallet,
+        string         $type,
+        string         $serviceType,
+        string         $amount,
+        string         $old,
+        string         $new,
+        string         $description
+    ): void {
+        TransactionLog::create([
+            'user_id' => $original->user_id,
+            'wallet_id' => $wallet->id,
+            'type' => $type,
+            'category' => $type === 'credit' ? 'refund' : 'reversal',
+            'image' => Utility::getAppLogo(),
+            'amount' => $amount,
+            'transaction_reference' => "{$serviceType}:{$original->transaction_reference}",
+            'service_type' => $serviceType,
+            'amount_before' => $old,
+            'amount_after' => $new,
+            'status' => 'successful',
+            'provider' => 'system',
+            'channel' => 'internal',
+            'currency' => 'NGN',
+            'description' => $description,
+            'payload' => json_encode([
+                'source' => 'nomba_webhook',
+                'original_transaction_id' => $original->id,
+                'provider' => 'system',
+                'channel' => 'internal',
+            ]),
+        ]);
+    }
+
+    private function syncNombaTransaction(TransactionLog $txn, array $data, string $status): NombaTransaction
+    {
+        $signedTxId = $data['data']['transaction']['transactionId'] ?? null;
+
+        $rowId = NombaTransaction::where('reference', $txn->transaction_reference)
+            ->when($signedTxId, fn($q) => $q->orWhere('transaction_id', $signedTxId)->orWhere('order_id', $signedTxId))
+            ->value('id');
+
+        $row = $rowId ? NombaTransaction::whereKey($rowId)->lockForUpdate()->first() : null;
+
+        if (!$row) {
+            return $this->createNombaTransaction($txn, $data);
+        }
+
+        $preserveExistingId = in_array($data['event_type'] ?? '', ['payout_refund', 'payment_reversal'], true)
+            && !empty($row->order_id)
+            && $row->order_id !== $row->reference;
+
+        $row->update([
+            'transaction_id' => $preserveExistingId ? $row->transaction_id : ($signedTxId ?? $row->transaction_id),
+            'order_id'       => $preserveExistingId ? $row->order_id : ($signedTxId ?? $row->order_id),
+            'status'         => $status,
+            'event_type'     => $data['event_type'],
+            'request_id'     => $data['requestId'] ?? $row->request_id,
+            'metadata'       => json_encode($data),
+        ]);
+
+        return $row;
+    }
+    /* ================================================================== *
+     |  PAYLOAD HELPERS & CHANNEL MAPPER
+     * ================================================================== */
+
+    private function getTransactionReference(array $data): ?string
+    {
+        return match ($data['event_type'] ?? null) {
+            'payment_success' => $data['data']['order']['orderReference']
+                ?? $data['data']['transaction']['merchantTxRef']
+                ?? $data['data']['transaction']['transactionId']
+                ?? null,
+            'payout_success', 'payout_failed', 'payout_refund' => $data['data']['transaction']['merchantTxRef']
+                ?? $data['data']['transaction']['transactionId']
+                ?? null,
+            default => $data['data']['transaction']['transactionId']
+                ?? $data['data']['transaction']['merchantTxRef']
+                ?? null
         };
     }
 
-    /**
-     * Find or create NombaTransaction record
-     */
-    private function findOrCreateNombaTransaction(TransactionLog $transaction, array $data): NombaTransaction
+    private function getOrderId(array $data): ?string
     {
-        $reference = $this->getTransactionReference($data);
-        $transactionId = $data['data']['transaction']['transactionId'];
+        return match ($data['event_type']) {
+            'payment_success' => $data['data']['order']['orderId']
+                ?? $data['data']['transaction']['transactionId']
+                ?? null,
 
-        $nombaTransaction = NombaTransaction::where('reference', $reference)
-            ->orWhere('transaction_id', $transactionId)
-            ->first();
+            'payout_success', 'payout_refund' => $data['data']['transaction']['transactionId'] ?? null,
+            default => $data['data']['order']['orderId']
+                ?? $data['data']['transaction']['transactionId']
+                ?? $data['data']['id']
+                ?? null
+        };
+    }
 
-        if (!$nombaTransaction) {
-            $nombaTransaction = $this->createNombaTransaction($transaction, $data);
-        } else {
-            $nombaTransaction->update([
-                'status' => self::STATUS_MAP[$data['event_type']] ?? 'pending',
-                'event_type' => $data['event_type'],
-                'metadata' => json_encode($data),
-            ]);
+    private function getTransactionAmount(array $data): float
+    {
+        return $data['data']['transaction']['transactionAmount'] ??
+            $data['data']['order']['amount']
+            ?? 0;
+    }
+
+    private function getCurrency(array $data): string
+    {
+        return $data['data']['order']['currency']
+            ?? $data['data']['order']['cardCurrency']
+            ?? 'NGN';
+    }
+
+    /**
+     * Maps Nomba multi-channel payment method identifiers accurately based on documentation.
+     */
+    private function getPaymentMethod(array $data): ?string
+    {
+        $method = $data['data']['order']['paymentMethod'] ?? null;
+
+        if ($method) {
+            return match ($method) {
+                'pay_with_stripe_card' => 'international_card',
+                'Pay With Volume'       => 'pay_by_bank',
+                'card_payment'          => 'card_payment',
+                default                 => $method,
+            };
         }
 
-        return $nombaTransaction;
+        if (isset($data['data']['transaction']['type'])) {
+            return match ($data['data']['transaction']['type']) {
+                'vact_transfer'    => 'virtual_account',
+                'transfer'         => 'bank_transfer',
+                'online_checkout'  => 'card_payment',
+                default            => $data['data']['transaction']['type'],
+            };
+        }
+
+        return $data['event_type'] === 'payout_success' ? 'bank_transfer' : null;
     }
 
-
     /**
-     * Handle failed payout
+     * 🚨 FIX: Removed 'card_payment' to prevent online checkout cards from triggering VA deposit logic.
      */
-    private function handlePayoutFailed(TransactionLog $transaction, NombaTransaction $nombaTransaction, array $data): array
+    private function isVirtualAccountFunding(array $data): bool
     {
-        $lockKey = "nomba_payout_failed_{$transaction->id}";
+        if (($data['event_type'] ?? '') !== 'payment_success') {
+            return false;
+        }
 
-        return Cache::lock($lockKey, 60)->block(10, function () use ($transaction, $nombaTransaction, $data) {
+        $type = $data['data']['transaction']['type'] ?? null;
+        $paymentMethod = $data['data']['order']['paymentMethod'] ?? null;
 
-            # Prevent duplicate failure processing
-            if ($transaction->fresh()->status === 'failed') {
-                PaymentLogger::log('Payout failure already processed, skipping', [
-                    'transaction_id' => $transaction->id
-                ]);
-                return ['success' => true, 'message' => 'Payout failure already processed'];
-            }
-
-            # Update transaction status
-            $transaction->update([
-                'status' => 'failed',
-                'provider_response' => json_encode($data),
-                'reason' => $data['data']['transaction']['failureReason'] ?? 'Payout failed'
-            ]);
-
-            # Update nomba transaction
-            $nombaTransaction->update(['status' => 'failed']);
-
-            # Refund wallet since payout failed
-            if ($transaction->wallet && $transaction->type === 'debit') {
-                $oldBalance = $transaction->wallet->amount;
-                $transaction->wallet->increment('amount', $transaction->amount);
-
-                $this->recordRefundTransaction(
-                    $transaction,
-                    $transaction->wallet,
-                    'payout_failed',
-                    $oldBalance,
-                    $transaction->wallet->fresh()->amount
-                );
-            }
-
-            # Send notifications
-            $this->sendNotifications($transaction->user, $transaction, $data, 'payout_failed');
-            $this->sendPushNotification(
-                $transaction->user,
-                'Transfer Failed',
-                "Your transfer of ₦" . number_format($transaction->amount, 2) . " could not be processed. Amount has been refunded."
-            );
-
-            PaymentLogger::log('Payout failed processed', [
-                'transaction_id' => $transaction->id,
-                'reason' => $data['data']['transaction']['failureReason'] ?? 'Unknown'
-            ]);
-
-            return ['success' => true, 'message' => 'Payout failure processed'];
-        });
+        return $type === 'vact_transfer'
+            || $type === 'bank_transfer'
+            || $paymentMethod === 'virtual_account'
+            || $paymentMethod === 'bank_transfer';
     }
 
-
-
-    /**
-     * Handle payment reversal
-     */
-    private function handlePaymentReversal(TransactionLog $transaction, NombaTransaction $nombaTransaction, array $data): array
-    {
-        $amount = $this->getTransactionAmount($data);
-
-        $lockKey = "nomba_payment_reversal_{$transaction->id}";
-
-        return Cache::lock($lockKey, 60)->block(10, function () use ($transaction, $nombaTransaction, $data, $amount) {
-
-            # Prevent duplicate reversal processing
-            if ($transaction->fresh()->status === 'reversed') {
-                PaymentLogger::log('Payment reversal already processed, skipping', [
-                    'transaction_id' => $transaction->id
-                ]);
-                return ['success' => true, 'message' => 'Payment reversal already processed'];
-            }
-
-            # Update transaction status
-            $transaction->update([
-                'status' => 'reversed',
-                'provider_response' => json_encode($data),
-                'reason' => $data['data']['transaction']['reversalReason'] ?? 'Payment reversed'
-            ]);
-
-            # Update nomba transaction
-            $nombaTransaction->update(['status' => 'reversed']);
-
-            # Reverse the wallet transaction if it was credited
-            if ($transaction->wallet && $transaction->type === 'credit') {
-                $oldBalance = $transaction->wallet->amount;
-
-                # Only reverse if wallet has sufficient balance
-                if ($oldBalance >= $amount) {
-                    $transaction->wallet->decrement('amount', $amount);
-                    $this->recordRefundTransaction(
-                        $transaction,
-                        $transaction->wallet,
-                        'payment_reversal',
-                        $oldBalance,
-                        $transaction->wallet->fresh()->amount
-                    );
-                } else {
-                    PaymentLogger::error('Insufficient balance for reversal', [
-                        'transaction_id' => $transaction->id,
-                        'wallet_balance' => $oldBalance,
-                        'reversal_amount' => $amount
-                    ]);
-                }
-            }
-
-            # Send notifications
-            $this->sendNotifications($transaction->user, $transaction, $data, 'payment_reversed');
-            $this->sendPushNotification(
-                $transaction->user,
-                'Payment Reversed',
-                "Your payment of ₦" . number_format($amount, 2) . " has been reversed"
-            );
-
-            PaymentLogger::log('Payment reversal processed', [
-                'transaction_id' => $transaction->id,
-                'amount' => $amount
-            ]);
-
-            return ['success' => true, 'message' => 'Payment reversal processed'];
-        });
-    }
-    /**
-     * Create NombaTransaction record
-     */
     private function createNombaTransaction(TransactionLog $transaction, array $data): NombaTransaction
     {
         return NombaTransaction::create([
-            'transaction_id' => $data['data']['transaction']['transactionId'],
+            'transaction_id' => $data['data']['transaction']['transactionId'] ?? null,
             'event_type' => $data['event_type'],
-            'request_id' => $data['requestId'],
+            'request_id' => $data['requestId'] ?? null,
             'reference' => $this->getTransactionReference($data),
             'order_id' => $this->getOrderId($data),
             'merchant_tx_ref' => $data['data']['transaction']['merchantTxRef'] ?? null,
@@ -592,10 +1033,10 @@ class NombaWebhookController extends Controller
             'currency' => $this->getCurrency($data),
             'payment_method' => $this->getPaymentMethod($data),
             'channel' => $data['data']['transaction']['originatingFrom'] ?? 'web',
-            'transaction_type' => $data['data']['transaction']['type'],
+            'transaction_type' => $data['data']['transaction']['type'] ?? 'unknown',
             'status' => self::STATUS_MAP[$data['event_type']] ?? 'pending',
-            'paid_at' => isset($data['data']['transaction']['time'])
-                ? Carbon::parse($data['data']['transaction']['time']) : now(),
+//            'paid_at' => isset($data['data']['transaction']['time'])
+//                ? Carbon::parse($data['data']['transaction']['time']) : now(),
             'card_type' => $data['data']['tokenizedCardData']['cardType'] ?? null,
             'card_last4' => $data['data']['order']['cardLast4Digits']
                 ?? substr($data['data']['tokenizedCardData']['cardPan'] ?? '', -4)
@@ -616,275 +1057,15 @@ class NombaWebhookController extends Controller
         ]);
     }
 
+    /* ================================================================== *
+     |  NOTIFICATIONS / TRACKING
+     * ================================================================== */
 
-    /**
-     * Handle payout refund
-     */
-    private function handlePayoutRefund(TransactionLog $transaction, NombaTransaction $nombaTransaction, array $data): array
-    {
-        $amount = $this->getTransactionAmount($data);
-
-        # Update transaction status
-        $transaction->update([
-            'status' => 'refunded',
-            'provider_response' => json_encode($data),
-            'reason' => $data['data']['transaction']['refundReason'] ?? 'Payout refunded'
-        ]);
-
-        # Update nomba transaction
-        $nombaTransaction->update(['status' => 'refunded']);
-
-        # Refund to wallet
-        if ($transaction->wallet && $transaction->type === 'debit') {
-            $oldBalance = $transaction->wallet->amount;
-            $transaction->wallet->increment('amount', $amount);
-
-            $this->recordRefundTransaction($transaction, $transaction->wallet, 'payout_refund', $oldBalance, $transaction->wallet->fresh()->amount);
-        }
-
-        # Send notifications
-        $this->sendNotifications($transaction->user, $transaction, $data, 'payout_refunded');
-        $this->sendPushNotification(
-            $transaction->user,
-            'Transfer Refunded',
-            "Your transfer of ₦" . number_format($amount, 2) . " has been refunded to your wallet"
-        );
-
-        PaymentLogger::log('Payout refund processed', [
-            'transaction_id' => $transaction->id,
-            'amount' => $amount
-        ]);
-
-        return ['success' => true, 'message' => 'Payout refund processed'];
-    }
-
-
-    /**
-     * Handle successful payment
-     */
-
-    private function handlePaymentSuccess(TransactionLog $transaction, NombaTransaction $nombaTransaction, array $data): array
-    {
-        $amount = $this->getTransactionAmount($data);
-        $lockKey = "nomba_payment_success_{$transaction->id}";
-
-        return Cache::lock($lockKey, 60)->block(10, function () use ($transaction, $nombaTransaction, $data, $amount) {
-
-            try {
-                return DB::transaction(function () use ($transaction, $nombaTransaction, $data, $amount) {
-
-                    if ($transaction->fresh()->status === 'successful') {
-                        PaymentLogger::log('Payment already processed', [
-                            'transaction_id' => $transaction->id
-                        ]);
-
-                        return ['success' => true, 'message' => 'Already processed'];
-                    }
-
-                    $paidAt = data_get($data, 'data.transaction.time')
-                        ? Carbon::parse(data_get($data, 'data.transaction.time'))
-                        : now();
-
-                    $requestId = data_get($data, 'data.requestId', "0");
-
-                    $transaction->update([
-                        'status' => 'successful',
-                        'paid_at' => $paidAt,
-                        'provider_response' => json_encode($data)
-                    ]);
-
-                    $nombaTransaction->update([
-                        'status' => 'success',
-                        'request_id' => $requestId
-                    ]);
-
-                    $feeCalculation = $this->calculateTransactionFee('nomba', 'deposit', $amount);
-
-                    if ($transaction->wallet && $transaction->type === 'credit') {
-                        $oldBalance = $transaction->wallet->amount;
-
-                        $transaction->wallet->increment('amount', $amount);
-
-                        $newBalance = $transaction->wallet->fresh()->amount;
-
-                        $transaction->update([
-                            'amount_before' => $oldBalance,
-                            'amount_after' => $newBalance
-                        ]);
-
-                        PaymentLogger::log('Wallet credited', [
-                            'wallet_id' => $transaction->wallet->id,
-                            'amount' => $amount,
-                            'old_balance' => $oldBalance,
-                            'new_balance' => $newBalance
-                        ]);
-                    }
-
-                    $this->processFeeTransaction($transaction, $feeCalculation, 'nomba');
-
-                    $this->sendNotifications($transaction->user, $transaction, $data, 'wallet_funding_completed');
-
-                    $this->sendPushNotification(
-                        $transaction->user,
-                        'Transaction Notification',
-                        "Your account has been credited with ₦" . number_format($amount, 2)
-                    );
-
-                    PaymentLogger::log('Payment success processed', [
-                        'transaction_id' => $transaction->id,
-                        'amount' => $amount
-                    ]);
-
-                    return ['success' => true, 'message' => 'Processed successfully'];
-                });
-
-            } catch (\Throwable $e) {
-                PaymentLogger::log('Payment success failed', [
-                    'transaction_id' => $transaction->id,
-                    'error' => $e->getMessage()
-                ]);
-
-                return ['success' => false, 'message' => 'Processing failed'];
-            }
-        });
-    }
-    /**
-     * Handle successful payout
-     */
-    private function handlePayoutSuccess(TransactionLog $transaction, NombaTransaction $nombaTransaction, array $data): array
-    {
-        $lockKey = "nomba_payout_success_{$transaction->id}";
-
-        return Cache::lock($lockKey, 60)->block(10, function () use ($transaction, $nombaTransaction, $data) {
-
-            # Prevent duplicate success processing
-            if ($transaction->fresh()->status === 'successful') {
-                PaymentLogger::log('Payout success already processed, skipping', [
-                    'transaction_id' => $transaction->id
-                ]);
-                return ['success' => true, 'message' => 'Payout success already processed'];
-            }
-
-            # Update transaction and nomba transaction status
-            $transaction->update([
-                'status' => 'successful',
-                'paid_at' => isset($data['data']['transaction']['time'])
-                    ? Carbon::parse($data['data']['transaction']['time']) : now(),
-                'provider_response' => json_encode($data)
-            ]);
-
-            $nombaTransaction->update(['status' => 'success']);
-
-            # Send notifications
-            $this->sendNotifications($transaction->user, $transaction, $data, 'external_bank_transfer_completed');
-
-            $amount = number_format($transaction->amount, 2);
-            $recipient = $data['data']['customer']['recipientName'] ?? 'recipient';
-            $this->sendPushNotification(
-                $transaction->user,
-                'Transaction Notification',
-                "₦{$amount} successfully sent to {$recipient}"
-            );
-
-            PaymentLogger::log('Payout success processed', [
-                'transaction_id' => $transaction->id,
-                'amount' => $transaction->amount
-            ]);
-
-            return ['success' => true, 'message' => 'Payout success processed'];
-        });
-    }
-
-    /**
-     * Handle failed payment
-     */
-    private function handlePaymentFailed(TransactionLog $transaction, NombaTransaction $nombaTransaction, array $data): array
-    {
-        # Update transaction status
-        $transaction->update([
-            'status' => 'failed',
-            'provider_response' => json_encode($data),
-            'reason' => $data['data']['transaction']['failureReason'] ?? 'Payment failed'
-        ]);
-
-        # Update nomba transaction
-        $nombaTransaction->update(['status' => 'failed']);
-
-        # If this was a debit transaction that failed, refund the wallet
-        if ($transaction->wallet && $transaction->type === 'debit' && $transaction->status === 'pending') {
-            $oldBalance = $transaction->wallet->amount;
-            $transaction->wallet->increment('amount', $transaction->amount);
-
-            $this->recordRefundTransaction($transaction, $transaction->wallet, 'payment_failed', $oldBalance, $transaction->wallet->fresh()->amount);
-        }
-
-        # Send notifications
-        $this->sendNotifications($transaction->user, $transaction, $data, 'payment_failed');
-        $this->sendPushNotification(
-            $transaction->user,
-            'Transaction Failed',
-            "Your payment of ₦" . number_format($transaction->amount, 2) . " could not be processed"
-        );
-
-        PaymentLogger::log('Payment failed processed', [
-            'transaction_id' => $transaction->id,
-            'reason' => $data['data']['transaction']['failureReason'] ?? 'Unknown'
-        ]);
-
-        return ['success' => true, 'message' => 'Payment failure processed'];
-    }
-
-
-    /**
-     * Record refund transaction
-     */
-    private function recordRefundTransaction(TransactionLog $originalTransaction, $wallet, string $serviceType, float $oldBalance, float $newBalance): void
-    {
-        $reference = Utility::txRef("reverse", "system");
-
-        $description = match ($serviceType) {
-            'payment_failed' => 'failed payment refund',
-            'payment_reversal' => 'reversed payment refund',
-            'payout_failed' => 'failed transfer refund',
-            'payout_refund' => 'payout refund',
-            'transfer_failed' => 'failed transfer refund',
-            'transfer_reversed' => 'reversed transfer refund',
-            default => 'transfer refund',
-        };
-
-        TransactionLog::create([
-            'user_id' => $originalTransaction->user->id,
-            'wallet_id' => $wallet->id,
-            'type' => 'credit',
-            'amount' => $originalTransaction->amount,
-            'category' => 'refund',
-            'transaction_reference' => $reference,
-            'service_type' => $serviceType,
-            'amount_before' => $oldBalance,
-            'amount_after' => $newBalance,
-            'status' => 'successful',
-            'provider' => 'system',
-            'channel' => 'internal',
-            'currency' => 'NGN',
-            'description' => $description,
-            'payload' => json_encode([
-                'source' => 'webhook_refund',
-                'original_transaction_id' => $originalTransaction->id,
-                'provider' => 'system',
-                'channel' => 'internal',
-            ])
-        ]);
-    }
-
-    /**
-     * Send notifications (push and in-app)
-     */
     private function sendNotifications($user, TransactionLog $transaction, array $data, string $eventType): void
     {
         if (!$user) return;
 
         try {
-            # Send in-app notification based on event type
             match ($eventType) {
                 'wallet_funding_completed' => $user->notify(new NombaFundedWallet($transaction, $data)),
                 'virtual_account_funding_completed' => $user->notify(new NombaVirtualAccountDepositNotification($transaction, $data)),
@@ -896,7 +1077,6 @@ class NombaWebhookController extends Controller
                 default => null
             };
 
-            # Track the event
             $this->trackWebhookEvent($eventType, $transaction, $data);
         } catch (\Exception $e) {
             PaymentLogger::error('Nomba webhook Notification sending failed', [
@@ -905,18 +1085,12 @@ class NombaWebhookController extends Controller
         }
     }
 
-    /**
-     * Send push notification safely
-     */
     private function sendPushNotification($user, string $title, string $message): void
     {
         if (!$user) return;
 
         try {
-            $options = [
-                'category' => 'transaction',
-            ];
-
+            $options = ['category' => 'transaction'];
             event(new PushNotificationEvent($user, $title, $message, $options));
             PaymentLogger::log("Push notification sent", ['user_id' => $user->id]);
         } catch (\Throwable $e) {
@@ -926,9 +1100,6 @@ class NombaWebhookController extends Controller
         }
     }
 
-    /**
-     * Track webhook events
-     */
     private function trackWebhookEvent(string $eventType, TransactionLog $transaction, array $webhookData): void
     {
         try {
@@ -954,9 +1125,6 @@ class NombaWebhookController extends Controller
         }
     }
 
-    /**
-     * Get event description for tracking
-     */
     private function getEventDescription(string $eventType, TransactionLog $transaction, array $webhookData): string
     {
         $amount = number_format($transaction->amount, 2);
@@ -968,27 +1136,29 @@ class NombaWebhookController extends Controller
             default => "Transaction of ₦{$amount} processed"
         };
     }
-    /**
-     * Create completed fee transaction record (reusable for all providers)
-     */
+
+    /* ================================================================== *
+     |  FEES / TIER LIMIT / REFERRAL
+     * ================================================================== */
+
     private function processFeeTransaction($transaction, $feeCalculation, $provider)
     {
         if (!$feeCalculation['success'] || $feeCalculation['fee'] <= 0) {
             return null;
         }
 
-        $wallet = $transaction->user->wallet;
+        $wallet = $this->lockWallet($transaction->wallet_id);
+        if (!$wallet) {
+            throw new \RuntimeException("Wallet missing for fee on transaction {$transaction->id}", self::RETRY_LATER);
+        }
 
-        # Actually deduct the fee from wallet
-        $feeOldBalance = $wallet->fresh()->amount;
-        $wallet->decrement('amount', $feeCalculation['fee']);
-        $feeNewBalance = $wallet->fresh()->amount;
+        [$feeOldBalance, $feeNewBalance] = $this->applyDelta($wallet, '-' . $this->dec($feeCalculation['fee']));
 
         $feeTransaction = $this->createCompletedFeeTransaction(
             $transaction->user,
             $transaction,
             $feeCalculation['fee'],
-            $transaction->transaction_reference,
+            'fee:' . $transaction->transaction_reference,
             $feeCalculation,
             $provider,
             $feeOldBalance,
@@ -1007,27 +1177,24 @@ class NombaWebhookController extends Controller
         return $feeTransaction;
     }
 
-    /**
-     * Create completed fee transaction record (reusable for all providers)
-     */
     private function createCompletedFeeTransaction($user, $mainTransaction, $feeAmount, $reference, $feeCalculation, $provider, $balanceBefore, $balanceAfter)
     {
-        $feeTransaction =  TransactionLog::create([
+        $feeTransaction = TransactionLog::create([
             'user_id' => $user->id,
             'wallet_id' => $user->wallet->id,
-            'type' => 'debit', # Fee is a debit from user's perspective
+            'type' => 'debit',
             'amount' => $feeAmount,
+            'image' => Utility::getAppLogo(),
             'category' => 'charges',
             'transaction_reference' => $reference,
             'service_type' => 'transaction_fee',
-            'amount_before' => $balanceBefore, // Balance before fee deduction
-            'amount_after' => $balanceAfter,   // Balance after fee deduction
-            'status' => 'successful', # Created as successful since payment confirmed
+            'amount_before' => $balanceBefore,
+            'amount_after' => $balanceAfter,
+            'status' => 'successful',
             'provider' => $provider,
-            'channel' => $provider ,
+            'channel' => $provider,
             'currency' => "NGN",
             'description' => "Charges",
-            'paid_at' => now(),
             'payload' => json_encode([
                 'parent_transaction_id' => $mainTransaction->id,
                 'fee_calculation' => $feeCalculation,
@@ -1035,27 +1202,20 @@ class NombaWebhookController extends Controller
             ]),
         ]);
 
-        # Also create record in PlatformFees table for better analytics
         PlatformFee::create([
             'transaction_id' => $mainTransaction->id,
             'user_id' => $user->id,
             'fee_amount' => $feeAmount,
             'fee_percentage' => $feeCalculation['fee_percentage'] ?? 0,
             'provider' => $provider,
-            'transaction_type' => $this->getTransactionType($mainTransaction), // deposit, transfer, etc.
+            'transaction_type' => $this->getTransactionType($mainTransaction),
         ]);
 
         return $feeTransaction;
     }
 
-
-
-    /**
-     * Get transaction type for platform fees
-     */
     private function getTransactionType($transaction): string
     {
-        // Map transaction categories to platform fee types
         $typeMapping = [
             'deposit' => 'deposit',
             'transfer' => 'transfer',
@@ -1066,10 +1226,6 @@ class NombaWebhookController extends Controller
         return $typeMapping[$transaction->category] ?? 'other';
     }
 
-
-    /**
-     * Calculate transaction fee based on provider, type, and amount (reusable)
-     */
     private function calculateTransactionFee($provider, $type, $amount): array
     {
         try {
@@ -1080,7 +1236,6 @@ class NombaWebhookController extends Controller
                 ->first();
 
             if (!$feeRule) {
-                // No fee structure found - continue with zero fee
                 return [
                     'success' => true,
                     'message' => "No fee structure configured for {$provider} {$type} - proceeding with zero fee",
@@ -1090,12 +1245,10 @@ class NombaWebhookController extends Controller
                 ];
             }
 
-            $fee = $feeRule->fee;
-
             return [
                 'success' => true,
                 'message' => 'Fee calculated successfully',
-                'fee' => (float) $fee,
+                'fee' => (float)$feeRule->fee,
                 'fee_percentage' => $feeRule->fee,
                 'fee_rule_id' => $feeRule->id,
                 'amount_range' => [
@@ -1104,7 +1257,6 @@ class NombaWebhookController extends Controller
                 ],
             ];
         } catch (\Exception $e) {
-            # Even on error, continue with zero fee instead of stopping transaction
             PaymentLogger::error('Fee calculation error - proceeding with zero fee', [
                 'provider' => $provider,
                 'type' => $type,
@@ -1122,43 +1274,23 @@ class NombaWebhookController extends Controller
         }
     }
 
-
-    /**
-     * Check if user's wallet balance exceeds their tier limit and lock wallet if necessary
-     *
-     * @param User $user
-     * @param float $newAmount The new amount that will be added to wallet
-     * @return array
-     */
     private function checkWalletTierLimit($user, $newAmount = 0)
     {
         try {
-            #  Get user's wallet
             $wallet = $user->wallet;
             if (!$wallet) {
-                return [
-                    'success' => false,
-                    'message' => 'User wallet not found',
-                    'wallet_locked' => false
-                ];
+                return ['success' => false, 'message' => 'User wallet not found', 'wallet_locked' => false];
             }
 
-            #  Get user's tier
             $tier = $user->tier;
             if (!$tier) {
-                return [
-                    'success' => false,
-                    'message' => 'User tier not found',
-                    'wallet_locked' => false
-                ];
+                return ['success' => false, 'message' => 'User tier not found', 'wallet_locked' => false];
             }
 
-            #  Calculate potential new wallet balance
-            $currentBalance = (float) $wallet->amount;
-            $potentialBalance = $currentBalance + (float) $newAmount;
-            $tierWalletLimit = $tier->wallet_balance !== null ? (float) $tier->wallet_balance : null;
+            $currentBalance = $this->dec($wallet->amount);
+            $potentialBalance = bcadd($currentBalance, $this->dec($newAmount), self::SCALE);
+            $tierWalletLimit = $tier->wallet_balance !== null ? $this->dec($tier->wallet_balance) : null;
 
-            #  If tier has no wallet limit set, allow transaction
             if (is_null($tierWalletLimit)) {
                 return [
                     'success' => true,
@@ -1170,9 +1302,7 @@ class NombaWebhookController extends Controller
                 ];
             }
 
-            #  Check if potential balance exceeds tier limit
-            if ($potentialBalance > $tierWalletLimit) {
-                #  Lock the wallet
+            if (bccomp($potentialBalance, $tierWalletLimit, self::SCALE) > 0) {
                 $wallet->update([
                     'status' => 'locked',
                     'has_exceeded_limit' => true
@@ -1185,7 +1315,7 @@ class NombaWebhookController extends Controller
                     'tier_limit' => $tierWalletLimit,
                     'current_balance' => $currentBalance,
                     'potential_balance' => $potentialBalance,
-                    'excess_amount' => $potentialBalance - $tierWalletLimit
+                    'excess_amount' => bcsub($potentialBalance, $tierWalletLimit, self::SCALE)
                 ]);
 
                 return [
@@ -1195,11 +1325,10 @@ class NombaWebhookController extends Controller
                     'current_balance' => $currentBalance,
                     'potential_balance' => $potentialBalance,
                     'tier_limit' => $tierWalletLimit,
-                    'excess_amount' => $potentialBalance - $tierWalletLimit
+                    'excess_amount' => bcsub($potentialBalance, $tierWalletLimit, self::SCALE)
                 ];
             }
 
-            #  Balance is within tier limit
             return [
                 'success' => true,
                 'message' => 'Wallet balance within tier limit',
@@ -1207,7 +1336,7 @@ class NombaWebhookController extends Controller
                 'current_balance' => $currentBalance,
                 'potential_balance' => $potentialBalance,
                 'tier_limit' => $tierWalletLimit,
-                'remaining_limit' => $tierWalletLimit - $potentialBalance
+                'remaining_limit' => bcsub($tierWalletLimit, $potentialBalance, self::SCALE)
             ];
 
         } catch (\Exception $e) {
@@ -1225,110 +1354,56 @@ class NombaWebhookController extends Controller
         }
     }
 
-
     private function processReferralReward(User $referee, TransactionLog $transaction, float $amount): void
     {
         $referralFee = Settings::get('referral_fee', 0);
         $minimumDeposit = Settings::get('referral_minimum_deposit_amount', 0);
 
         try {
-            # Check minimum deposit requirement
             if ($amount < $minimumDeposit) {
-                PaymentLogger::log('Deposit below minimum for referral reward', [
-                    'referee_id' => $referee->id,
-                    'amount' => $amount,
-                    'minimum_required' => $minimumDeposit
-                ]);
                 return;
             }
 
-            # Check if user was referred
             $referral = Referral::where('referred_id', $referee->id)->first();
-
             if (!$referral) {
-                PaymentLogger::log('User was not referred by anyone', [
-                    'referee_id' => $referee->id
-                ]);
                 return;
             }
 
-            # ✅ Use database transaction with locks to prevent race conditions
             DB::transaction(function () use ($referral, $referee, $transaction, $amount, $referralFee) {
-
-                # Lock the referral row to prevent concurrent processing
-                $lockedReferral = Referral::where('id', $referral->id)
-                    ->lockForUpdate()
-                    ->first();
-
+                $lockedReferral = Referral::where('id', $referral->id)->lockForUpdate()->first();
                 if (!$lockedReferral) {
-                    PaymentLogger::log('Referral not found during lock', [
-                        'referral_id' => $referral->id
-                    ]);
                     return;
                 }
 
-                # ✅ Check for existing reward with lock to prevent duplicates
-                $existingReward = ReferralReward::where('referral_id', $lockedReferral->id)
-                    ->lockForUpdate()
-                    ->first();
-
+                $existingReward = ReferralReward::where('referral_id', $lockedReferral->id)->lockForUpdate()->first();
                 if ($existingReward) {
-                    PaymentLogger::log('Referral reward already paid - skipping duplicate payment', [
-                        'referral_id' => $lockedReferral->id,
-                        'referee_id' => $referee->id,
-                        'existing_reward_id' => $existingReward->id,
-                        'already_paid_at' => $existingReward->rewarded_at,
-                        'current_transaction_id' => $transaction->id,
-                        'current_amount' => $amount
-                    ]);
                     return;
                 }
 
-                # ✅ Additional check: ensure this specific transaction hasn't triggered a reward
-                $transactionReward = ReferralReward::where('transaction_id', $transaction->id)
-                    ->lockForUpdate()
-                    ->first();
-
+                $transactionReward = ReferralReward::where('transaction_id', $transaction->id)->lockForUpdate()->first();
                 if ($transactionReward) {
-                    PaymentLogger::log('Transaction already processed for referral reward', [
-                        'transaction_id' => $transaction->id,
-                        'existing_reward_id' => $transactionReward->id
-                    ]);
                     return;
                 }
 
-                # Get referrer
                 $referrer = User::find($lockedReferral->referrer_id);
-
                 if (!$referrer || !$referrer->wallet) {
-                    PaymentLogger::log('Referrer or wallet not found', [
-                        'referrer_id' => $lockedReferral->referrer_id,
-                        'referral_id' => $lockedReferral->id
-                    ]);
                     return;
                 }
 
-                # ✅ Lock the referrer's wallet to prevent concurrent balance updates
-                $referrerWallet = Wallet::where('id', $referrer->wallet->id)
-                    ->lockForUpdate()
-                    ->first();
-
+                $referrerWallet = Wallet::where('id', $referrer->wallet->id)->lockForUpdate()->first();
                 if (!$referrerWallet) {
-                    PaymentLogger::log('Referrer wallet not found during lock', [
-                        'wallet_id' => $referrer->wallet->id
-                    ]);
                     return;
                 }
 
-                $oldBalance = $referrerWallet->amount;
+                $oldBalance = $this->dec($referrerWallet->amount);
+                $feeDecimal = $this->dec($referralFee);
 
-                # Create reward transaction
                 $rewardTransaction = TransactionLog::create([
                     'user_id' => $referrer->id,
                     'wallet_id' => $referrerWallet->id,
-                    'amount' => $referralFee,
+                    'amount' => $feeDecimal,
                     'amount_before' => $oldBalance,
-                    'amount_after' => $oldBalance + $referralFee,
+                    'amount_after' => bcadd($oldBalance, $feeDecimal, self::SCALE),
                     'currency' => 'NGN',
                     'description' => "Referral bonus for {$referee->first_name} {$referee->last_name}'s first deposit",
                     'status' => 'successful',
@@ -1341,8 +1416,7 @@ class NombaWebhookController extends Controller
                     'provider' => 'system',
                     'transaction_reference' => Utility::txRef("referral", "system"),
                     'channel' => 'referral_program',
-                    'paid_at' => now(),
-                    'provider_response' => json_encode([
+                    'provider_response' => ([
                         'referral_id' => $lockedReferral->id,
                         'referee_transaction_id' => $transaction->id,
                         'referee_deposit_amount' => $amount,
@@ -1350,10 +1424,8 @@ class NombaWebhookController extends Controller
                     ])
                 ]);
 
-                # ✅ Credit the wallet
                 $referrerWallet->increment('amount', $referralFee);
 
-                #/ Create referral reward record (this should have unique constraint on referral_id)
                 try {
                     $referralReward = ReferralReward::create([
                         'referrer_id' => $referrer->id,
@@ -1367,18 +1439,6 @@ class NombaWebhookController extends Controller
                         'rewarded_at' => now()
                     ]);
 
-                    PaymentLogger::log('Referral reward paid successfully - FIRST TIME PAYMENT', [
-                        'reward_id' => $referralReward->id,
-                        'referrer_id' => $referrer->id,
-                        'referee_id' => $referee->id,
-                        'reward_amount' => $referralFee,
-                        'referee_deposit_amount' => $amount,
-                        'reward_transaction_id' => $rewardTransaction->id,
-                        'referrer_old_balance' => $oldBalance,
-                        'referrer_new_balance' => $referrerWallet->fresh()->amount
-                    ]);
-
-                    # Send notification to referrer
                     $this->sendPushNotification(
                         $referrer,
                         'Referral Bonus Received! 🎉',
@@ -1386,26 +1446,14 @@ class NombaWebhookController extends Controller
                     );
 
                 } catch (\Illuminate\Database\QueryException $e) {
-                    # Handle duplicate entry error (if unique constraint exists)
                     if ($e->errorInfo[1] == 1062 || str_contains($e->getMessage(), 'Duplicate entry')) {
-                        PaymentLogger::log('Referral reward already paid (caught by unique constraint)', [
-                            'referral_id' => $lockedReferral->id,
-                            'transaction_id' => $transaction->id,
-                            'error' => $e->getMessage()
-                        ]);
-
-                        # Rollback the wallet increment since reward creation failed
                         $referrerWallet->decrement('amount', $referralFee);
-
-                        # Mark the transaction as failed
                         $rewardTransaction->update([
                             'status' => 'failed',
                             'reason' => 'Duplicate referral reward detected'
                         ]);
-
                         return;
                     }
-
                     throw $e;
                 }
             });
@@ -1419,108 +1467,67 @@ class NombaWebhookController extends Controller
         }
     }
 
+    /* ================================================================== *
+     |  SIGNATURE VERIFICATION (Dual-Check: Raw Body & Reconstructed Spec)
+     * ================================================================== */
 
-    /**
-     * Verify a Nomba webhook request
-     *
-     * @param Request $request
-     * @return bool
-     */
     public static function verifyNombaSignature(Request $request): bool
     {
         try {
-            // 1. Get signature from header
             $receivedSignature = $request->header(self::SIGNATURE_HEADER);
-            if (!$receivedSignature) {
-                PaymentLogger::warning('Nomba webhook missing signature header');
-                return false;
-            }
-
-            // 2. Get timestamp from header
             $timestamp = $request->header(self::TIMESTAMP_HEADER);
-            if (!$timestamp) {
-                PaymentLogger::warning('Nomba webhook missing timestamp header');
-                return false;
-            }
-
-            // 3. Get webhook secret key from config
             $secretKey = config('services.nomba.webhook_secret');
-            if (!$secretKey) {
-                PaymentLogger::error('Nomba webhook secret not configured');
+
+            if (!$receivedSignature || !$timestamp || !$secretKey) {
+                PaymentLogger::warning('Nomba webhook missing headers or secret config');
                 return false;
             }
 
-            // 4. Get raw payload as JSON string
-            $payload = $request->getContent();
+            $rawBody = $request->getContent();
 
-            // 5. Decode payload into array
-            $data = json_decode($payload, true);
-            if (!$data) {
-                PaymentLogger::warning('Nomba webhook payload is not valid JSON');
+            // Check 1: Standard Webhook Raw HTTP Body Digest
+            $rawHash = base64_encode(hash_hmac('sha256', $rawBody, $secretKey, true));
+            $rawHex = hash_hmac('sha256', $rawBody, $secretKey);
+
+            if (hash_equals($rawHash, $receivedSignature) || hash_equals($rawHex, $receivedSignature)) {
+                return true;
+            }
+
+            // Check 2: Nomba Formatted Reconstructed Colon String Spec
+            $data = json_decode($rawBody, true);
+            if (!is_array($data)) {
                 return false;
             }
 
-            // 6. Build the string to hash according to Nomba spec
-            $eventType = $data['event_type'] ?? '';
-            $requestId = $data['requestId'] ?? '';
-            $userId = $data['data']['merchant']['userId'] ?? '';
-            $walletId = $data['data']['merchant']['walletId'] ?? '';
-            $transactionId = $data['data']['transaction']['transactionId'] ?? '';
-            $transactionType = $data['data']['transaction']['type'] ?? '';
-            $transactionTime = $data['data']['transaction']['time'] ?? '';
             $transactionResponseCode = $data['data']['transaction']['responseCode'] ?? '';
-
-            // If responseCode is "null", treat as empty string
             if ($transactionResponseCode === "null") {
                 $transactionResponseCode = '';
             }
 
             $hashingPayload = sprintf(
                 "%s:%s:%s:%s:%s:%s:%s:%s:%s",
-                $eventType,
-                $requestId,
-                $userId,
-                $walletId,
-                $transactionId,
-                $transactionType,
-                $transactionTime,
+                $data['event_type'] ?? '',
+                $data['requestId'] ?? '',
+                $data['data']['merchant']['userId'] ?? '',
+                $data['data']['merchant']['walletId'] ?? '',
+                $data['data']['transaction']['transactionId'] ?? '',
+                $data['data']['transaction']['type'] ?? '',
+                $data['data']['transaction']['time'] ?? '',
                 $transactionResponseCode,
                 $timestamp
             );
 
-            // 7. Generate HMAC-SHA256 and encode in Base64
             $calculatedSignature = base64_encode(
                 hash_hmac('sha256', $hashingPayload, $secretKey, true)
             );
 
-            // 8. Timing-safe comparison
-            $isValid = hash_equals($calculatedSignature, $receivedSignature);
-
-            if ($isValid) {
-                PaymentLogger::log('Nomba webhook signature verified successfully');
-            } else {
-                PaymentLogger::warning('Nomba webhook signature mismatch', [
-                    'received' => substr($receivedSignature, 0, 20) . '...',
-                    'calculated' => substr($calculatedSignature, 0, 20) . '...',
-                    'payload_sample' => substr($hashingPayload, 0, 100) . '...'
-                ]);
-            }
-
-            return $isValid;
+            return hash_equals($calculatedSignature, $receivedSignature);
 
         } catch (\Exception $e) {
             PaymentLogger::error('Error verifying Nomba webhook signature', [
                 'message' => $e->getMessage(),
-                'trace' => $e->getTraceAsString()
             ]);
             return false;
         }
     }
-
-
-
-
 }
-
-
-

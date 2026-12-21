@@ -136,29 +136,37 @@ class GiftCardService
     public function confirmPayment(GiftCard $giftCard): GiftCard
     {
         return DB::transaction(function () use ($giftCard) {
-            $giftCard->update(['status' => 'paid']);
+            $lockedGiftCard = GiftCard::whereKey($giftCard->id)->lockForUpdate()->firstOrFail();
 
-            $user = $giftCard->user;
-            $wallet = Wallet::where('user_id', $user->id)->lockForUpdate()->firstOrFail();
+            if ($lockedGiftCard->status !== 'pending') {
+                throw new \RuntimeException('Gift card has already been processed.');
+            }
 
-            $walletBalanceBefore = $wallet->amount;
-            $wallet->amount += $giftCard->evaluated_value;
+            $lockedGiftCard->update(['status' => 'paid']);
+
+            $wallet = Wallet::where('user_id', $lockedGiftCard->user_id)->lockForUpdate()->firstOrFail();
+
+            $creditAmount = number_format((float) $lockedGiftCard->evaluated_value, 2, '.', '');
+            $walletBalanceBefore = number_format((float) $wallet->amount, 2, '.', '');
+            $walletBalanceAfter = bcadd($walletBalanceBefore, $creditAmount, 2);
+
+            $wallet->amount = $walletBalanceAfter;
             $wallet->save();
 
             TransactionLog::create_transaction([
-                'service_type' => 'giftcard',
-                'user_id' => $giftCard->user_id,
-                'amount' => $giftCard->evaluated_value,
+                'service_type'  => 'giftcard',
+                'user_id'       => $lockedGiftCard->user_id,
+                'amount'        => $creditAmount,
                 'amount_before' => $walletBalanceBefore,
-                'amount_after' => $wallet->amount,
-                'status' => 'success',
-                'wallet_id' => $wallet->id,
-                'provider' => 'system',
-                'type' => 'credit',
-                'description' => "Gift card credited ₦{$giftCard->evaluated_value}",
+                'amount_after'  => $walletBalanceAfter,
+                'status'        => 'successful',
+                'wallet_id'     => $wallet->id,
+                'provider'      => 'system',
+                'type'          => 'credit',
+                'description'   => "Gift card credited ₦{$creditAmount}",
             ]);
 
-            return $giftCard->fresh();
+            return $lockedGiftCard->fresh();
         });
     }
 

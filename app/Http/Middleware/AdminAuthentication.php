@@ -25,6 +25,14 @@ class AdminAuthentication
             return redirect()->route('admin.login');
         }
 
+        if (isset($user->is_active) && !$user->is_active) {
+            Auth::guard('admin')->logout();
+            if ($request->expectsJson()) {
+                return response()->json(['message' => 'Account deactivated'], 403);
+            }
+            return redirect()->route('admin.login')->withErrors(['email' => 'Your admin account has been deactivated.']);
+        }
+
         return $next($request);
     }
 

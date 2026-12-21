@@ -3,11 +3,11 @@
 namespace App\Http\Controllers\v1\Betting;
 
 use App\Events\PushNotificationEvent;
-use App\Helpers\RedbillerLogger;
+use App\Helpers\BillLogger;
 use App\Helpers\Utility;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\GlobalRequest;
-use App\Jobs\ProcessSafeHavenBettingRevenueSweepJob;
+use App\Jobs\ProcessSafeHavenNgnRevenueSweepJob;
 use App\Models\PaymentServiceCharges;
 use App\Models\PlatformRevenue;
 use App\Models\TransactionLog;
@@ -15,6 +15,7 @@ use App\Models\User;
 use App\Models\Wallet;
 use Exception;
 use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -81,7 +82,7 @@ class NCWalletController extends Controller
     {
         $user = auth()->user();
         $idempotencyKey = request()->attributes->get('idempotency_key');
-        RedbillerLogger::log('[NC-BETTING-FUND] Initiated', ['user_id' => $user->id, 'correlation_id' => $idempotencyKey]);
+        BillLogger::log('[NC-BETTING-FUND] Initiated', ['user_id' => $user->id, 'correlation_id' => $idempotencyKey]);
         $responsePayload = Utility::executeWithWalletLock(function () use ($validated, $user, $idempotencyKey) {
             $transactionLog = null;
             $walletDebited = false;
@@ -133,40 +134,35 @@ class NCWalletController extends Controller
                 # Generate unique transaction reference
                 $reference = 'NCBET' . strtoupper(Str::random(12));
 
-                RedbillerLogger::log("[NC-BETTING-FUND-{$reference}] Processing for user {$user->id} - Amount: {$amount}, Charges: {$charges}, Total: {$total}", [
+                BillLogger::log("[NC-BETTING-FUND-{$reference}] Processing for user {$user->id} - Amount: {$amount}, Charges: {$charges}, Total: {$total}", [
                     'correlation_id' => $idempotencyKey
                 ]);
 
-               #   Start database transaction
-                return DB::transaction(function () use ($validated, $user, $wallet, $amount, $charges, $total, $idempotencyKey, $reference, &$transactionLog, &$walletDebited) {
+                $totalStr = bcadd(bcadd((string) $amount, '0', 2), bcadd((string) $charges, '0', 2), 2);
+                $newBalance = '0.00';
 
-                    # Lock wallet for update
-                    $wallet = Wallet::where('id', $wallet->id)
-                        ->lockForUpdate()
-                        ->first();
-
+                # Phase 1: Atomic debit inside DB transaction & row lock (no external HTTP inside DB lock!)
+                $debitPhase = DB::transaction(function () use ($validated, $user, $wallet, $amount, $charges, $totalStr, $idempotencyKey, $reference, &$transactionLog, &$walletDebited, &$newBalance) {
+                    $wallet = Wallet::where('id', $wallet->id)->lockForUpdate()->first();
                     if (!$wallet) {
                         throw new \Exception('Wallet not found');
                     }
 
-                    # Get balance before transaction
-                    $balanceBefore = $wallet->amount;
-
-                    RedbillerLogger::log("[NC-BETTING-FUND-{$reference}] Wallet locked - Balance: {$balanceBefore}");
-
-                    # Double-check balance inside lock using bcmath
                     $balanceBefore = bcadd((string) $wallet->amount, '0', 2);
-                    $totalStr = bcadd(bcadd((string) $amount, '0', 2), bcadd((string) $charges, '0', 2), 2);
+                    BillLogger::log("[NC-BETTING-FUND-{$reference}] Wallet locked - Balance: {$balanceBefore}");
+
                     if (bccomp($balanceBefore, $totalStr, 2) < 0) {
                         return [
-                            'status' => 'error',
-                            'message' => 'Insufficient wallet balance',
-                            'error' => 'Insufficient wallet balance',
-                            'status_code' => 400
+                            'ok' => false,
+                            'response' => [
+                                'status' => 'error',
+                                'message' => 'Insufficient wallet balance',
+                                'error' => 'Insufficient wallet balance',
+                                'status_code' => 400
+                            ],
                         ];
                     }
 
-                    # Pre-debit SafeHaven liquidity check (only when preferred_provider === 'safehaven' && !should_sweep)
                     $preferredProvider = strtolower(trim((string) \App\Models\Settings::get('preferred_provider', '')));
                     $shouldAutoSweep = filter_var(\App\Models\Settings::get('should_sweep', false), FILTER_VALIDATE_BOOLEAN);
                     if ($preferredProvider === 'safehaven' && !$shouldAutoSweep) {
@@ -176,10 +172,13 @@ class NCWalletController extends Controller
                             ->first();
                         if (!$userVa) {
                             return [
-                                'status' => 'error',
-                                'message' => 'No SafeHaven virtual account linked to your profile.',
-                                'error' => 'Missing SafeHaven virtual account',
-                                'status_code' => 400
+                                'ok' => false,
+                                'response' => [
+                                    'status' => 'error',
+                                    'message' => 'No SafeHaven virtual account linked to your profile.',
+                                    'error' => 'Missing SafeHaven virtual account',
+                                    'status_code' => 400
+                                ],
                             ];
                         }
                         $liquidity = app(\App\Services\SafeHavenSettlementService::class)->verifyVirtualAccountLiquidity(
@@ -190,15 +189,22 @@ class NCWalletController extends Controller
                         );
                         if (!($liquidity['sufficient'] ?? false)) {
                             return [
-                                'status' => 'error',
-                                'message' => $liquidity['user_message'] ?? 'Insufficient balance to complete betting funding.',
-                                'error' => 'Insufficient SafeHaven liquidity',
-                                'status_code' => 400
+                                'ok' => false,
+                                'response' => [
+                                    'status' => 'error',
+                                    'message' => $liquidity['user_message'] ?? 'Insufficient balance to complete betting funding.',
+                                    'error' => 'Insufficient SafeHaven liquidity',
+                                    'status_code' => 400
+                                ],
                             ];
                         }
                     }
 
-                    # Create transaction log in pending state
+                    $newBalance = bcsub($balanceBefore, $totalStr, 2);
+                    $wallet->amount = $newBalance;
+                    $wallet->save();
+                    $walletDebited = true;
+
                     $transactionLog = TransactionLog::create([
                         'user_id' => $user->id,
                         'wallet_id' => $wallet->id,
@@ -209,166 +215,169 @@ class NCWalletController extends Controller
                         'transaction_reference' => $reference,
                         'service_type' => 'betting-payment',
                         'amount_before' => $balanceBefore,
-                        'amount_after' => $balanceBefore,
-                        'status' => 'pending',
+                        'amount_after' => $newBalance,
+                        'status' => 'processing',
                         'provider' => 'ncwallet',
                         'channel' => 'api',
                         'currency' => 'NGN',
                         'idempotency_key' => $idempotencyKey,
                         'image' => request()->image,
                         'description' => "Betting account funding for {$validated['product']} - Customer ID: {$validated['customer_id']}",
-                        'provider_response' => ([]),
-                        'payload' => ([
+                        'provider_response' => [],
+                        'payload' => [
                             'product' => $validated['product'],
                             'customer_id' => $validated['customer_id'],
                             'phone_no' => $validated['phone_no'] ?? null,
                             'product_code' => $validated['product'],
                             'amount' => $amount,
                             'reference' => $reference
-                        ]),
+                        ],
                     ]);
 
-                    # Debit the wallet using bcmath
-                    $wallet->amount = bcsub($balanceBefore, $totalStr, 2);
-                    $wallet->save();
-                    $walletDebited = true;
-                    $newBalance = (string) $wallet->amount;
+                    BillLogger::log("[NC-BETTING-FUND-{$reference}] Wallet debited - Before: {$balanceBefore}, After: {$newBalance}");
 
-                    RedbillerLogger::log("[NC-BETTING-FUND-{$reference}] Wallet debited - Before: {$balanceBefore}, After: {$newBalance}");
+                    return ['ok' => true];
+                });
 
-                    # Update transaction log with new balance
-                    $transactionLog->update([
-                        'amount_after' => $newBalance,
-                        'status' => 'processing'
-                    ]);
+                if (!$debitPhase['ok']) {
+                    return $debitPhase['response'];
+                }
 
-                    # Make the API call to NC Wallet
+                # Phase 2: External HTTP call OUTSIDE DB transaction lock
+                $ncWalletResponse = null;
+                try {
                     $ncWalletResponse = Http::timeout(30)
                         ->withHeaders($this->getAuthHeaders())
                         ->post("{$this->baseUrl}/betting", [
-                            'ref_id'    => $reference,
-                            'betsite_id' => (int) $validated['product'],
+                            'ref_id'         => $reference,
+                            'betsite_id'     => (int) $validated['product'],
                             'betting_number' => $validated['customer_id'],
-                            'amount'       => $amount,
-                            'bypass'      => false,
+                            'amount'         => $amount,
+                            'bypass'         => false,
                         ]);
+                } catch (ConnectionException $e) {
+                    # Network timeout -> NEVER auto-refund! Leave 'processing' for reconciliation.
+                    BillLogger::warning("[NC-BETTING-FUND-{$reference}] Connection timeout — left in processing (no blind refund)", [
+                        'user_id' => $user->id,
+                        'error'   => $e->getMessage(),
+                    ]);
 
-                    # Handle HTTP request failure
-                    if (!$ncWalletResponse->successful()) {
-                        # Refund the wallet since API call failed
-                        $wallet->amount = bcadd((string) $wallet->amount, $totalStr, 2);
-                        $wallet->save();
-
-                        $transactionLog->update([
-                            'status' => 'failed',
-                            'fee_sweep_status' => 'skipped_failed',
-                            'provider_response' => ([
-                                'error' => 'HTTP request failed',
-                                'status_code' => $ncWalletResponse->status(),
-                                'response' => $ncWalletResponse->body(),
-                                'refunded' => true
-                            ]),
-                            'amount_after' => $wallet->amount
-                        ]);
-
-                       RedbillerLogger::error("[NC-BETTING-FUND-{$reference}] HTTP request failed - wallet refunded", [
-                            'user_id' => $user->id,
-                            'status_code' => $ncWalletResponse->status(),
-                            'error' => $ncWalletResponse->body(),
-                            'amount_refunded' => $total
-                        ]);
-
-                        return [
-                            'status' => 'error',
-                            'message' => 'Payment failed - amount refunded to wallet',
-                            'error' => 'Provider service unavailable',
-                            'status_code' => 400
-                        ];
-                    }
-
-                    $responseData = $ncWalletResponse->json();
-
-                    # Check API business logic success
-                    $isApiSuccess = isset($responseData['status']) &&
-                        (strtolower($responseData['status']) === 'success' || $responseData['status'] === true || $responseData['status'] === 'true');
-
-                    if ($isApiSuccess) {
-
-                        $charge = $responseData['data']['charge'] ?? $responseData['charge'] ?? 0;
-
-                        $transactionLog->update([
-                            'status' => 'successful',
-                            'provider_response' => ($responseData),
-                            'fee' => $charge
-                        ]);
-
-                        $this->sendPushNotification(
-                            $user,
-                            'Betting account funding successful',
-                            "Your betting account has been funded successfully!"
-                        );
-
-                        $this->recordBettingCharges($responseData, $user, $reference, $amount, $charges);
-
-                        RedbillerLogger::log("[NC-BETTING-FUND-{$reference}] Completed successfully", [
-                            'user_id' => $user->id,
+                    return [
+                        'status' => 'processing',
+                        'message' => 'Betting account funding is being processed. Please check your transaction history shortly.',
+                        'data' => [
+                            'reference' => $reference,
                             'amount' => $amount,
-                            'wallet_balance_after' => $newBalance
-                        ]);
+                            'transaction_id' => $transactionLog->id,
+                            'transaction_status' => 'processing',
+                        ],
+                        'status_code' => 202
+                    ];
+                }
 
-                        # Dispatch SafeHaven revenue sweep AFTER DB transaction commits (never inside uncommitted tx)
-                        $freshTx = $transactionLog->fresh();
-                        DB::afterCommit(function () use ($totalStr, $user, $freshTx) {
-                            $this->dispatchBettingRevenueSweep($totalStr, $user, $freshTx);
-                        });
+                # Phase 3: Classify outcome (5xx / 429 = ambiguous -> leave processing; 4xx = definitive pre-execution failure)
+                if ($ncWalletResponse->serverError() || $ncWalletResponse->status() === 429) {
+                    BillLogger::warning("[NC-BETTING-FUND-{$reference}] Provider 5xx/429 — left in processing (no blind refund)", [
+                        'user_id'     => $user->id,
+                        'status_code' => $ncWalletResponse->status(),
+                    ]);
 
-                        return [
-                            'status' => 'success',
-                            'message' => 'Betting account funding initiated successfully',
-                            'data' => [
-                                'reference' => $reference,
-                                'amount' => $amount,
-                                'transaction_id' => $transactionLog->id,
-                                'wallet_balance' => $newBalance,
-                                'customer_profile' => $responseData['data']['customer_name'] ?? $responseData['customer_name'] ?? null,
-                                'transaction_status' => $responseData['data']['status'] ?? 'Successful',
-                                'ncwallet_response' => $responseData
-                            ],
-                            'status_code' => 200
-                        ];
+                    return [
+                        'status' => 'processing',
+                        'message' => 'Betting account funding is being processed. Please check your transaction history shortly.',
+                        'data' => [
+                            'reference' => $reference,
+                            'amount' => $amount,
+                            'transaction_id' => $transactionLog->id,
+                            'transaction_status' => 'processing',
+                        ],
+                        'status_code' => 202
+                    ];
+                }
 
-                    } else {
-                        # API returned 200 but business logic failed - refund wallet
-                        $wallet->amount = bcadd((string) $wallet->amount, $totalStr, 2);
-                        $wallet->save();
+                if ($ncWalletResponse->clientError()) {
+                    $this->refundRejectedBettingTransaction($user, $transactionLog, $totalStr, $reference, [
+                        'error'       => 'HTTP 4xx client rejection',
+                        'status_code' => $ncWalletResponse->status(),
+                    ]);
 
-                        $errorMessage = $responseData['message'] ?? 'Unknown error from provider';
+                    BillLogger::error("[NC-BETTING-FUND-{$reference}] Definitive 4xx rejection - wallet refunded", [
+                        'user_id'     => $user->id,
+                        'status_code' => $ncWalletResponse->status(),
+                    ]);
 
-                        $transactionLog->update([
-                            'status' => 'failed',
-                            'fee_sweep_status' => 'skipped_failed',
-                            'provider_response' => array_merge(is_array($responseData) ? $responseData : [], ['refunded' => true]),
-                            'amount_after' => $wallet->amount
-                        ]);
+                    return [
+                        'status' => 'error',
+                        'message' => 'Payment failed - amount refunded to wallet',
+                        'error' => 'Provider rejected request',
+                        'status_code' => 400
+                    ];
+                }
 
-                       RedbillerLogger::error("[NC-BETTING-FUND-{$reference}] Business logic failed - wallet refunded", [
-                            'user_id' => $user->id,
-                            'api_message' => $errorMessage,
-                            'amount_refunded' => $total,
-                            'correlation_id' => $idempotencyKey
-                        ]);
+                $responseData = $ncWalletResponse->json() ?? [];
+                $isApiSuccess = isset($responseData['status']) &&
+                    (strtolower((string) $responseData['status']) === 'success' || $responseData['status'] === true || $responseData['status'] === 'true');
 
-                        return [
-                            'status' => 'error',
-                            'message' => 'Payment failed - amount refunded to wallet',
-                            'error' => $errorMessage,
-                            'status_code' => 400
-                        ];
-                    }
-                });
+                if ($isApiSuccess) {
+                    $charge = $responseData['data']['charge'] ?? $responseData['charge'] ?? 0;
+
+                    $transactionLog->update([
+                        'status'            => 'successful',
+                        'provider_response' => $responseData,
+                        'fee'               => $charge,
+                    ]);
+
+                    $this->sendPushNotification(
+                        $user,
+                        'Betting account funding successful',
+                        'Your betting account has been funded successfully!'
+                    );
+
+                    $this->recordBettingCharges($responseData, $user, $reference, $amount, $charges);
+
+                    BillLogger::log("[NC-BETTING-FUND-{$reference}] Completed successfully", [
+                        'user_id'              => $user->id,
+                        'amount'               => $amount,
+                        'wallet_balance_after' => $newBalance,
+                    ]);
+
+                    $freshTx = $transactionLog->fresh();
+                    $this->dispatchBettingRevenueSweep($totalStr, $user, $freshTx);
+
+                    return [
+                        'status' => 'success',
+                        'message' => 'Betting account funding initiated successfully',
+                        'data' => [
+                            'reference'          => $reference,
+                            'amount'             => $amount,
+                            'transaction_id'     => $transactionLog->id,
+                            'wallet_balance'     => $newBalance,
+                            'customer_profile'   => $responseData['data']['customer_name'] ?? $responseData['customer_name'] ?? null,
+                            'transaction_status' => $responseData['data']['status'] ?? 'Successful',
+                        ],
+                        'status_code' => 200
+                    ];
+                }
+
+                # Definitive business-logic rejection on HTTP 200 -> refund atomically
+                $errorMessage = $responseData['message'] ?? 'Unknown error from provider';
+                $this->refundRejectedBettingTransaction($user, $transactionLog, $totalStr, $reference, is_array($responseData) ? $responseData : []);
+
+                BillLogger::error("[NC-BETTING-FUND-{$reference}] Business logic failed - wallet refunded", [
+                    'user_id'        => $user->id,
+                    'api_message'    => $errorMessage,
+                    'correlation_id' => $idempotencyKey,
+                ]);
+
+                return [
+                    'status' => 'error',
+                    'message' => 'Payment failed - amount refunded to wallet',
+                    'error' => $errorMessage,
+                    'status_code' => 400
+                ];
 
             } catch (ValidationException $e) {
-               RedbillerLogger::error("[NC-BETTING-FUND-{$reference}] Validation failed", [
+                BillLogger::error("[NC-BETTING-FUND] Validation failed", [
                     'user_id' => $user->id,
                     'errors' => $e->errors(),
                     'correlation_id' => $idempotencyKey
@@ -382,10 +391,9 @@ class NCWalletController extends Controller
                 ];
 
             } catch (Exception $e) {
-               RedbillerLogger::error("[NC-BETTING-FUND-{$reference}] Exception", [
+                BillLogger::error("[NC-BETTING-FUND] Exception", [
                     'user_id' => $user->id,
                     'error' => $e->getMessage(),
-                    'trace' => $e->getTraceAsString()
                 ]);
 
                 return [
@@ -450,7 +458,7 @@ class NCWalletController extends Controller
             ], 200);
 
         } catch (\Exception $e) {
-            RedbillerLogger::error('Get bet sites error', ['error' => $e->getMessage()]);
+            BillLogger::error('Get bet sites error', ['error' => $e->getMessage()]);
 
             return response()->json([
                 'status'  => 'error',
@@ -475,7 +483,7 @@ class NCWalletController extends Controller
     public function verifyBettingAccount($data): JsonResponse
     {
 
-        RedbillerLogger::log('Verify betting account',  ['data' => $data]);
+        BillLogger::log('Verify betting account',  ['data' => $data]);
         try {
             $ncWalletResponse = Http::timeout(30)
                 ->withHeaders($this->getAuthHeaders())
@@ -531,7 +539,7 @@ class NCWalletController extends Controller
             ], 422);
 
         } catch (Exception $e) {
-            RedbillerLogger::error('Betting account verification error', [
+            BillLogger::error('Betting account verification error', [
                 'error'   => $e->getMessage(),
                 'payload' => $data
             ]);
@@ -575,7 +583,7 @@ class NCWalletController extends Controller
                 'commission'       => $charge,
                 'profit'           => $profit,
                 'platform'         => 'ncwallet',
-                'platform_charges' => request()->charge ?? 0,
+                'platform_charges' => $charges,
                 'unique_element'   => $responseData['data']['customer_id'] ?? null,
                 'channel'          => 'api',
                 'response_code'    => $responseData['status'] ?? null,
@@ -583,7 +591,7 @@ class NCWalletController extends Controller
                 'raw_response'     => $responseData,
             ]);
         } catch (\Exception $e) {
-           RedbillerLogger::error('Error recording betting charges', [
+            BillLogger::error('Error recording betting charges', [
                 'reference' => $reference,
                 'error' => $e->getMessage(),
             ]);
@@ -608,13 +616,55 @@ class NCWalletController extends Controller
         try {
             $options = ['category' => 'transaction'];
             event(new PushNotificationEvent($user, $title, $message, $options));
-            RedbillerLogger::log("Push notification sent", ['user_id' => $user->id]);
+            BillLogger::log("Push notification sent", ['user_id' => $user->id]);
         } catch (\Throwable $e) {
-           RedbillerLogger::error("Push notification failed", ['error' => $e->getMessage()]);
+            BillLogger::error("Push notification failed", ['error' => $e->getMessage()]);
         }
     }
 
+    /**
+     * Atomically refund a definitively rejected NCWallet betting transaction with full ledger trail.
+     */
+    private function refundRejectedBettingTransaction(User $user, TransactionLog $transactionLog, string $totalStr, string $reference, array $providerResponse): void
+    {
+        DB::transaction(function () use ($user, $transactionLog, $totalStr, $reference, $providerResponse) {
+            $lockedLog = TransactionLog::whereKey($transactionLog->id)->lockForUpdate()->first();
+            if (!$lockedLog || $lockedLog->status !== 'processing') {
+                return;
+            }
 
+            $lockedLog->update([
+                'status'            => 'failed',
+                'fee_sweep_status'  => 'skipped_failed',
+                'provider_response' => array_merge($providerResponse, ['refunded' => true]),
+            ]);
+
+            $wallet = Wallet::where('user_id', $user->id)->lockForUpdate()->first();
+            if ($wallet) {
+                $refundBefore = bcadd((string) $wallet->amount, '0', 2);
+                $refundAfter = bcadd($refundBefore, $totalStr, 2);
+                $wallet->amount = $refundAfter;
+                $wallet->save();
+
+                TransactionLog::create([
+                    'user_id'               => $user->id,
+                    'wallet_id'             => $wallet->id,
+                    'type'                  => 'credit',
+                    'category'              => 'refund',
+                    'service_type'          => 'betting_refund',
+                    'amount'                => $totalStr,
+                    'amount_before'         => $refundBefore,
+                    'amount_after'          => $refundAfter,
+                    'status'                => 'successful',
+                    'provider'              => 'ncwallet',
+                    'channel'               => 'internal',
+                    'currency'              => 'NGN',
+                    'transaction_reference' => 'betting_refund:' . $reference,
+                    'description'           => 'Betting funding refund',
+                ]);
+            }
+        });
+    }
 
     /**
      * Dispatch the SafeHaven betting revenue sweep job.
@@ -625,13 +675,13 @@ class NCWalletController extends Controller
         TransactionLog $transaction
     ): void {
         try {
-            ProcessSafeHavenBettingRevenueSweepJob::dispatch(
+            ProcessSafeHavenNgnRevenueSweepJob::dispatch(
                 (string) $amount,
                 $user,
                 $transaction
             );
 
-            RedbillerLogger::log(
+            BillLogger::log(
                 'Successfully dispatched betting revenue sweep job',
                 [
                     'user_id' => $user->getKey(),
@@ -641,7 +691,7 @@ class NCWalletController extends Controller
             );
 
         } catch (\Throwable $e) {
-            RedbillerLogger::error(
+            BillLogger::error(
                 'Failed to dispatch betting revenue sweep job',
                 [
                     'user_id' => $user->getKey(),

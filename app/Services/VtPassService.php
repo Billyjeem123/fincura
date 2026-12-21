@@ -1170,8 +1170,8 @@ class VtPassService {
                 'connect_timeout' => 10     # Faster failure on bad network
             ]);
 
-            $username = (string) config('services.vtpass.username', env('VTPASS_USERNAME', ''));
-            $password = (string) config('services.vtpass.password', env('VTPASS_PASSWORD', ''));
+            $username = (string) config('services.vtpass.username', '');
+            $password = (string) config('services.vtpass.password', '');
 
             $headers = [
                 'Content-Type'  => 'application/json',

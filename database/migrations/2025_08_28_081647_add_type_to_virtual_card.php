@@ -21,8 +21,10 @@ return new class extends Migration
      */
     public function down(): void
     {
-        Schema::table('virtual_card', function (Blueprint $table) {
-            //
-        });
+        if (Schema::hasColumn('virtual_cards', 'type')) {
+            Schema::table('virtual_cards', function (Blueprint $table) {
+                $table->dropColumn('type');
+            });
+        }
     }
 };

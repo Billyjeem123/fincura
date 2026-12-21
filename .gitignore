@@ -1,4 +1,5 @@
 /.phpunit.cache
+.phpunit.result.cache
 /node_modules
 /public/build
 /public/hot
@@ -17,7 +18,9 @@ npm-debug.log
 yarn-error.log
 /.fleet
 /.idea
+/**/.idea
 /.vscode
+docs/korapay/*.postman_collection.json
 /config/firebase.json
 /storage/app/firebase.json
 public/firebase-messaging-sw.js

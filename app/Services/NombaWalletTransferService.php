@@ -7,6 +7,7 @@ use App\Helpers\Utility;
 use App\Models\NombaTransaction;
 use App\Models\TransactionLog;
 use App\Models\VirtualAccount;
+use App\Models\Wallet;
 use Carbon\Carbon;
 use GuzzleHttp\Exception\TransferException;
 use Illuminate\Support\Facades\Auth;
@@ -31,8 +32,10 @@ class NombaWalletTransferService
 
             Utility::ensureIsNotRateLimited();
 
-            # Validate sender has sufficient balance
-            if (!$this->validateSufficientBalance($user, $data['amount'])) {
+            # Validate sender has sufficient balance (under row lock)
+            $lockedWallet = Wallet::where('user_id', $user->id)->lockForUpdate()->first();
+            if (!$lockedWallet || !$this->validateSufficientBalance($user, (float) $data['amount'], $lockedWallet)) {
+                DB::rollBack();
                 return [
                     'success' => false,
                     'error' => 'Insufficient wallet balance',
@@ -43,6 +46,7 @@ class NombaWalletTransferService
 
             #  Verify transaction PIN
             if (!$this->verifyTransactionPin($user, $data['pin'])) {
+                DB::rollBack();
                 return [
                     'success' => false,
                     'error' => 'Invalid transaction PIN',
@@ -53,6 +57,7 @@ class NombaWalletTransferService
             # Validate receiver account
             $receiverValidation = $this->validateReceiverAccount($data['user_id']);
             if (!$receiverValidation['valid']) {
+                DB::rollBack();
                 return [
                     'success' => false,
                     'error' => $receiverValidation['error'],
@@ -190,15 +195,23 @@ class NombaWalletTransferService
     }
 
     /**
-     * Validate sender has sufficient balance
+     * Validate sender has sufficient balance using decimal-safe bccomp.
      */
-    private function validateSufficientBalance($user, float $amount): bool
+    public function validateSufficientBalance($user, float|string $amount, ?Wallet $wallet = null): bool
     {
-        $wallet = $user->wallet;
+        $wallet = $wallet ?? $user->wallet;
         if (!$wallet) {
             return false;
         }
-        return $wallet->amount;
+
+        $normalizedAmount = number_format((float) $amount, 2, '.', '');
+        if (bccomp($normalizedAmount, '0.00', 2) <= 0) {
+            return false;
+        }
+
+        $currentBalance = number_format((float) $wallet->amount, 2, '.', '');
+
+        return bccomp($currentBalance, $normalizedAmount, 2) >= 0;
     }
 
     /**
@@ -295,16 +308,23 @@ class NombaWalletTransferService
     }
 
     /**
-     * Update wallet balances after successful transfer
+     * Update wallet balances after successful transfer using row lock and bcmath.
      */
     private function updateWalletBalances($user, float $amount, TransactionLog $transaction): void
     {
-        $wallet = $user->wallet;
-        $totalDeduction = $amount + ($transaction->nombaTransaction->fee ?? 0);
+        $wallet = Wallet::where('user_id', $user->id)->lockForUpdate()->first();
+        if (!$wallet) {
+            return;
+        }
 
-        $newBalance = $wallet->amount - $totalDeduction;
+        $normalizedAmount = number_format($amount, 2, '.', '');
+        $fee = number_format((float) ($transaction->nombaTransaction->fee ?? 0), 2, '.', '');
+        $totalDeduction = bcadd($normalizedAmount, $fee, 2);
+
+        $currentBalance = number_format((float) $wallet->amount, 2, '.', '');
+        $newBalance = bcsub($currentBalance, $totalDeduction, 2);
+
         $wallet->update(['amount' => $newBalance]);
-
         $transaction->update(['amount_after' => $newBalance]);
     }
 

@@ -51,7 +51,6 @@ class User extends Authenticatable
         'restriction_date',
         'image',
         'is_active',
-        'has_received_migration_transfer'
     ];
 
     /**
@@ -62,6 +61,8 @@ class User extends Authenticatable
     protected $hidden = [
         'password',
         'remember_token',
+        'pin',
+        'otp',
     ];
 
     /**
@@ -72,7 +73,6 @@ class User extends Authenticatable
     protected $casts = [
         'email_verified_at' => 'datetime',
         'has_exceeded_limit' => 'boolean',
-        'has_received_migration_transfer' => 'boolean',
     ];
 
     public function wallet()

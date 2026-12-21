@@ -127,7 +127,7 @@
                 <div class="container-fluid">
                     <div class="row">
                         <div class="col-md-6">
-                            <script>document.write(new Date().getFullYear())</script> © Bilpay
+                            <script>document.write(new Date().getFullYear())</script> © Fincura
                         </div>
                     </div>
                 </div>

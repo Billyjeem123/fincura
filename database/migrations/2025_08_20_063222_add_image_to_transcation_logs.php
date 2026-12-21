@@ -21,8 +21,8 @@ return new class extends Migration
      */
     public function down(): void
     {
-        Schema::table('transcation_logs', function (Blueprint $table) {
-            //
+        Schema::table('transaction_logs', function (Blueprint $table) {
+            $table->dropColumn('image');
         });
     }
 };

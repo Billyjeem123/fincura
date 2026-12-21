@@ -220,11 +220,9 @@
                                                     <div class="mb-3">
                                                         <label for="preferred_provider" class="form-label font-weight-bold">Choose Payment Provider</label>
                                                         <select name="preferred_provider" id="preferred_provider" class="form-select form-control">
-                                                            <option value="paystack" {{ \App\Models\Settings::get('preferred_provider') === 'paystack' ? 'selected' : '' }}>Paystack</option>
+                                                            <option value="safehaven" {{ \App\Models\Settings::get('preferred_provider', 'safehaven') === 'safehaven' ? 'selected' : '' }}>Safe Haven</option>
                                                             <option value="nomba" {{ \App\Models\Settings::get('preferred_provider') === 'nomba' ? 'selected' : '' }}>Nomba</option>
-                                                            <option value="9psb" {{ \App\Models\Settings::get('preferred_provider') === '9psb' ? 'selected' : '' }}>9PSB</option>
-                                                            <option value="safehaven" {{ \App\Models\Settings::get('preferred_provider') === 'safehaven' ? 'selected' : '' }}>Safehaven</option>
-                                                            <option value="korapay" {{ \App\Models\Settings::get('preferred_provider') === 'korapay' ? 'selected' : '' }}>Korapay</option>
+                                                            <option value="korapay" {{ \App\Models\Settings::get('preferred_provider') === 'korapay' ? 'selected' : '' }}>KoraPay</option>
                                                         </select>
                                                     </div>
                                                 </form>
@@ -263,9 +261,7 @@
                                                     <div class="mb-3">
                                                         <label for="preferred_betting_provider" class="form-label font-weight-bold">Choose Betting Provider</label>
                                                         <select name="preferred_betting_provider" id="preferred_betting_provider" class="form-select form-control">
-                                                            <option value="ncwallet" {{ \App\Models\Settings::get('preferred_betting_provider', 'ncwallet') === 'ncwallet' ? 'selected' : '' }}>NC Wallet</option>
-                                                            <option value="redbiller" {{ \App\Models\Settings::get('preferred_betting_provider') === 'redbiller' ? 'selected' : '' }}>Redbiller</option>
-                                                            <option value="9psb" {{ \App\Models\Settings::get('preferred_betting_provider') === '9psb' ? 'selected' : '' }}>9PSB</option>
+                                                            <option value="ncwallet" selected>NC Wallet</option>
                                                         </select>
                                                     </div>
                                                 </form>

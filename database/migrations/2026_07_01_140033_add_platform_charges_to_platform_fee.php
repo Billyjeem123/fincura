@@ -21,8 +21,8 @@ return new class extends Migration
      */
     public function down(): void
     {
-        Schema::table('platform_fee', function (Blueprint $table) {
-            //
+        Schema::table('platform_revenues', function (Blueprint $table) {
+            $table->dropColumn('platform_charges');
         });
     }
 };

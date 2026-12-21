@@ -61,7 +61,7 @@ return [
 
     'asset_url' => env('ASSET_URL', '/'),
     'admin_domain' => env('ADMIN_DOMAIN', 'admin.test'),
-    'api_domain' => env('API_DOMAIN', 'bilpay.test'),
+    'api_domain' => env('API_DOMAIN', 'fincura.test'),
 
     /*
     |--------------------------------------------------------------------------
@@ -197,7 +197,6 @@ return [
          */
         App\Providers\AppServiceProvider::class,
         App\Providers\AuthServiceProvider::class,
-        App\Providers\AIServiceProvider::class,
         // App\Providers\BroadcastServiceProvider::class,
         App\Providers\EventServiceProvider::class,
         App\Providers\RouteServiceProvider::class,

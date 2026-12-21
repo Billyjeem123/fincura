@@ -90,8 +90,8 @@ class FirebaseCredentialsService
                 }
             }
 
-            // 2. Optional FIREBASE_CREDENTIALS_BASE64 env var fallback
-            $envBase64 = env('FIREBASE_CREDENTIALS_BASE64');
+            // 2. Optional FIREBASE_CREDENTIALS_BASE64 config fallback
+            $envBase64 = config('services.fcm.credentials_base64');
             if (is_string($envBase64) && trim($envBase64) !== '') {
                 try {
                     $raw = base64_decode(trim($envBase64), true);

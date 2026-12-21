@@ -4,7 +4,6 @@ namespace App\Services;
 
 use App\Helpers\AccountManagerLogger;
 use App\Jobs\CreateNombaAccountJob;
-use App\Models\PaystackCustomer;
 use App\Models\User;
 
 class VirtualAccountManager
@@ -101,53 +100,21 @@ class VirtualAccountManager
      */
     private function createVirtualAccountForUser($user, string $provider): void
     {
-        switch ($provider) {
-            case 'paystack':
-                $this->createPaystackAccountNumber($user);
-                break;
-
+        switch (strtolower($provider)) {
             case 'nomba':
-//                $this->createNombaAccountNumber($user);
                 CreateNombaAccountJob::dispatch($user);
                 break;
 
+            case 'korapay':
+                \App\Jobs\CreateKoraPayVirtualAccountJob::dispatch($user);
+                break;
 
+            case 'safehaven':
+                // SafeHaven virtual accounts are provisioned via SafeHaven KYC/sub-account flow.
+                break;
 
             default:
-                throw new \Exception("Unsupported provider: {$provider}");
-        }
-    }
-
-    /**
-     * Create Paystack account number for user
-     *
-     * @param User $user
-     * @return void
-     * @throws \Exception
-     */
-    private function createPaystackAccountNumber($user): void
-    {
-        $paystackService = new PaystackService();
-        $paystackCustomer = PaystackCustomer::where('user_id', $user->id)->first();
-        if (!$paystackCustomer) {
-            $customerData = [
-                'email' => $user->email,
-                'first_name' => $user->first_name,
-                'last_name' => $user->last_name,
-                'phone' => $user->phone,
-            ];
-            $customerResult = $paystackService->createCustomerValidationOnly($customerData);
-
-            if (!$customerResult['success']) {
-                throw new \Exception('Failed to create Paystack customer: ' . $customerResult['message']);
-            }
-            $paystackCustomer = $paystackService->saveCustomer($customerResult['data'], $user->id);
-        }
-        $dedicatedAccountResult = $paystackService->createDedicatedAccount($paystackCustomer->customer_code, $user->id);
-        $response = $dedicatedAccountResult->getData(true);
-
-        if (!$response['status']) {
-            throw new \Exception('Failed to create Paystack account number: ' . ($response['message'] ?? 'Unknown error'));
+                throw new \InvalidArgumentException("Unsupported provider: {$provider}");
         }
     }
 

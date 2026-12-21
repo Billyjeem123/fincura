@@ -16,8 +16,8 @@
                             </div>
                         </div>
                         <div class="col-md-6 py-2 text-end">
-                            <a href="{{ route('configure-payment') }}" class="btn btn-sm btn-info mb-2">
-                                <i class="uil-wallet"></i> Configure Gateways
+                            <a href="{{ route('admin.providers.index') }}" class="btn btn-sm btn-info mb-2">
+                                <i class="uil-sliders-v-alt"></i> Manage Providers
                             </a>
                             <a href="{{ route('admin.home') }}" class="btn btn-sm btn-secondary mb-2">
                                 <i class="uil-dashboard"></i> Dashboard
@@ -26,58 +26,14 @@
                     </div>
 
                     @php
-                        $preferredProvider = strtolower((string) \App\Models\Settings::get('preferred_provider', 'paystack'));
+                        $preferredProvider = strtolower((string) \App\Models\Settings::get('preferred_provider', 'safehaven'));
                         $isAutoSweepEnabled = filter_var(\App\Models\Settings::get('should_sweep', 0), FILTER_VALIDATE_BOOLEAN);
                     @endphp
 
                         <!-- Payment Gateway Status Cards -->
                     <div class="row mb-4">
-                        <!-- Paystack Card -->
-                        <div class="col-md-3 mb-3 mb-md-0">
-                            <div class="card border-0 shadow-sm h-100">
-                                <div class="card-body">
-                                    <div class="d-flex justify-content-between align-items-center">
-                                        <div>
-                                            <h5 class="card-title text-primary mb-1">Paystack Gateway</h5>
-                                            <p class="text-muted mb-0 small">Online payments & transfers</p>
-                                        </div>
-                                        <div class="form-check form-switch">
-                                            <input class="form-check-input" type="checkbox" id="paystackStatus" {{ $preferredProvider === 'paystack' ? 'checked' : '' }} disabled>
-                                            <label class="form-check-label" for="paystackStatus">
-                                                <span class="badge {{ $preferredProvider === 'paystack' ? 'bg-success' : 'bg-secondary' }}">
-                                                    {{ $preferredProvider === 'paystack' ? 'Active' : 'Inactive' }}
-                                                </span>
-                                            </label>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- Nomba Card -->
-                        <div class="col-md-3 mb-3 mb-md-0">
-                            <div class="card border-0 shadow-sm h-100">
-                                <div class="card-body">
-                                    <div class="d-flex justify-content-between align-items-center">
-                                        <div>
-                                            <h5 class="card-title text-info mb-1">Nomba Gateway</h5>
-                                            <p class="text-muted mb-0 small">Virtual accounts & transfers</p>
-                                        </div>
-                                        <div class="form-check form-switch">
-                                            <input class="form-check-input" type="checkbox" id="nombaStatus" {{ $preferredProvider === 'nomba' ? 'checked' : '' }} disabled>
-                                            <label class="form-check-label" for="nombaStatus">
-                                                <span class="badge {{ $preferredProvider === 'nomba' ? 'bg-success' : 'bg-secondary' }}">
-                                                    {{ $preferredProvider === 'nomba' ? 'Active' : 'Inactive' }}
-                                                </span>
-                                            </label>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-
                         <!-- SafeHaven Card -->
-                        <div class="col-md-3 mb-3 mb-md-0">
+                        <div class="col-md-4 mb-3 mb-md-0">
                             <div class="card border-0 shadow-sm h-100">
                                 <div class="card-body">
                                     <div class="d-flex justify-content-between align-items-center">
@@ -98,20 +54,42 @@
                             </div>
                         </div>
 
-                        <!-- 9PSB Card -->
-                        <div class="col-md-3">
+                        <!-- Nomba Card -->
+                        <div class="col-md-4 mb-3 mb-md-0">
                             <div class="card border-0 shadow-sm h-100">
                                 <div class="card-body">
                                     <div class="d-flex justify-content-between align-items-center">
                                         <div>
-                                            <h5 class="card-title text-success mb-1">9PSB Gateway</h5>
+                                            <h5 class="card-title text-info mb-1">Nomba Gateway</h5>
                                             <p class="text-muted mb-0 small">Virtual accounts & transfers</p>
                                         </div>
                                         <div class="form-check form-switch">
-                                            <input class="form-check-input" type="checkbox" id="ninePsbStatus" {{ $preferredProvider === '9psb' ? 'checked' : '' }} disabled>
-                                            <label class="form-check-label" for="ninePsbStatus">
-                                                <span class="badge {{ $preferredProvider === '9psb' ? 'bg-success' : 'bg-secondary' }}">
-                                                    {{ $preferredProvider === '9psb' ? 'Active' : 'Inactive' }}
+                                            <input class="form-check-input" type="checkbox" id="nombaStatus" {{ $preferredProvider === 'nomba' ? 'checked' : '' }} disabled>
+                                            <label class="form-check-label" for="nombaStatus">
+                                                <span class="badge {{ $preferredProvider === 'nomba' ? 'bg-success' : 'bg-secondary' }}">
+                                                    {{ $preferredProvider === 'nomba' ? 'Active' : 'Inactive' }}
+                                                </span>
+                                            </label>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- KoraPay Card -->
+                        <div class="col-md-4">
+                            <div class="card border-0 shadow-sm h-100">
+                                <div class="card-body">
+                                    <div class="d-flex justify-content-between align-items-center">
+                                        <div>
+                                            <h5 class="card-title text-primary mb-1">KoraPay Gateway</h5>
+                                            <p class="text-muted mb-0 small">Virtual accounts & payouts</p>
+                                        </div>
+                                        <div class="form-check form-switch">
+                                            <input class="form-check-input" type="checkbox" id="korapayStatus" {{ $preferredProvider === 'korapay' ? 'checked' : '' }} disabled>
+                                            <label class="form-check-label" for="korapayStatus">
+                                                <span class="badge {{ $preferredProvider === 'korapay' ? 'bg-success' : 'bg-secondary' }}">
+                                                    {{ $preferredProvider === 'korapay' ? 'Active' : 'Inactive' }}
                                                 </span>
                                             </label>
                                         </div>

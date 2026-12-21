@@ -17,13 +17,13 @@ class PreferredProviderRequest extends FormRequest
                 'nullable',
                 'required_without:preferred_betting_provider',
                 'string',
-                'in:paystack,nomba,9psb,safehaven,korapay',
+                'in:safehaven,nomba,korapay',
             ],
             'preferred_betting_provider' => [
                 'nullable',
                 'required_without:preferred_provider',
                 'string',
-                'in:ncwallet,redbiller,9psb',
+                'in:ncwallet',
             ],
         ];
     }

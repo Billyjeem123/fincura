@@ -184,20 +184,23 @@ class NetworkProviderController extends Controller
     {
         try {
             $validated = $request->validated();
+            $user = auth()->user();
+
+            // Verify transaction PIN BEFORE creating the pending Airtime-to-Cash request.
+            // Note: Wallet is NOT credited here — admin reviews proof and approves before credit is issued.
+            if (!$user || !$this->verifyTransactionPin($user, $validated['transaction_pin'])) {
+                return Utility::outputData(false, "Invalid transaction PIN", [], 403);
+            }
+
             $airtimeRequest = AirtimeToCash::create([
-                'user_id' => Auth::id(),
+                'user_id' => $user->id,
                 'message' => $validated['message'] ?? null,
                 'amount' => $validated['amount'] ?? null,
                 'file' => $validated['file'],
                 'network_provider_id' => $validated['network_provider_id'],
                 'status' => 'pending',
+                'is_completed' => false,
             ]);
-
-
-            $user = auth()->user();
-            if (!$this->verifyTransactionPin($user, $validated['transaction_pin'])) {
-                return Utility::outputData(false , "Invalid transaction PIN", [], 200);
-            }
 
            // $this->sendAdminNotification($airtimeRequest);
 
@@ -258,38 +261,131 @@ class NetworkProviderController extends Controller
     // Add these methods to your NetworkProviderController class
 
     /**
-     * Approve a transfer
+     * Approve an Airtime-to-Cash transfer AFTER admin verifies proof,
+     * crediting the calculated payout atomically to the user's wallet.
      */
     public function approveTransfer($id)
     {
         try {
-            $transfer = AirtimeToCash::findOrFail($id);
+            $creditedAmount = '0.00';
+            $targetUserId = null;
 
-            $transfer->update([
-                'status' => 'completed',
-                'is_completed' => true,
-            ]);
+            \Illuminate\Support\Facades\DB::transaction(function () use ($id, &$creditedAmount, &$targetUserId) {
+                $transfer = AirtimeToCash::with('network')->lockForUpdate()->findOrFail($id);
 
-            return redirect()->back()->with('success', 'Transfer approved successfully!');
+                if ($transfer->status !== 'pending') {
+                    throw new \RuntimeException('This Airtime-to-Cash request has already been processed.');
+                }
+
+                $rawAmount = number_format((float) $transfer->amount, 2, '.', '');
+                if (bccomp($rawAmount, '0.00', 2) <= 0) {
+                    throw new \RuntimeException('Invalid Airtime-to-Cash amount.');
+                }
+
+                $adminRate = number_format((float) ($transfer->network->admin_rate ?? 0), 2, '.', '');
+                $feeAmount = bcmul($rawAmount, bcdiv($adminRate, '100', 6), 2);
+                $expectedReturn = bcsub($rawAmount, $feeAmount, 2);
+
+                if (bccomp($expectedReturn, '0.00', 2) <= 0) {
+                    throw new \RuntimeException('Calculated Airtime-to-Cash payout must be greater than zero.');
+                }
+
+                $wallet = \App\Models\Wallet::where('user_id', $transfer->user_id)->lockForUpdate()->firstOrFail();
+                $balanceBefore = number_format((float) $wallet->amount, 2, '.', '');
+                $balanceAfter = bcadd($balanceBefore, $expectedReturn, 2);
+
+                $wallet->amount = $balanceAfter;
+                $wallet->save();
+
+                $transfer->update([
+                    'status'       => 'completed',
+                    'is_completed' => true,
+                ]);
+
+                $networkName = $transfer->network->network_name ?? 'Network';
+                $reference = Utility::txRef('airtime-to-cash', 'system');
+
+                \App\Models\TransactionLog::create([
+                    'user_id'               => $transfer->user_id,
+                    'wallet_id'             => $wallet->id,
+                    'type'                  => 'credit',
+                    'category'              => 'airtime_to_cash',
+                    'service_type'          => 'airtime_to_cash',
+                    'purpose'               => 'airtime_to_cash_payout',
+                    'payable_type'          => \App\Models\Wallet::class,
+                    'payable_id'            => $wallet->id,
+                    'amount'                => $expectedReturn,
+                    'charges'               => $feeAmount,
+                    'amount_before'         => $balanceBefore,
+                    'amount_after'          => $balanceAfter,
+                    'currency'              => 'NGN',
+                    'status'                => 'successful',
+                    'provider'              => 'system',
+                    'channel'               => 'admin_approval',
+                    'transaction_reference' => $reference,
+                    'description'           => "Airtime to Cash approved ({$networkName})",
+                ]);
+
+                \App\Models\AdminActivityLog::track(
+                    'Airtime to Cash',
+                    "Approved Airtime-to-Cash #{$transfer->id} and credited ₦{$expectedReturn} to user #{$transfer->user_id}"
+                );
+
+                $creditedAmount = $expectedReturn;
+                $targetUserId = $transfer->user_id;
+            });
+
+            if ($targetUserId) {
+                try {
+                    $recipient = User::find($targetUserId);
+                    if ($recipient) {
+                        event(new \App\Events\PushNotificationEvent(
+                            $recipient,
+                            'Airtime to Cash Approved',
+                            "Your Airtime-to-Cash request has been approved and ₦" . number_format((float) $creditedAmount, 2) . " has been credited to your wallet.",
+                            ['category' => 'transaction', 'type' => 'airtime_to_cash']
+                        ));
+                    }
+                } catch (\Throwable $e) {
+                    // Do not fail completed approval if push alert fails
+                }
+            }
+
+            return redirect()->back()->with('success', 'Transfer approved and user wallet credited successfully!');
+        } catch (\RuntimeException $e) {
+            return redirect()->back()->with('error', $e->getMessage());
         } catch (\Exception $e) {
             return redirect()->back()->with('error', 'Failed to approve transfer. Please try again.');
         }
     }
 
     /**
-     * Reject a transfer
+     * Reject a pending transfer
      */
     public function rejectTransfer($id)
     {
         try {
-            $transfer = AirtimeToCash::findOrFail($id);
+            \Illuminate\Support\Facades\DB::transaction(function () use ($id) {
+                $transfer = AirtimeToCash::lockForUpdate()->findOrFail($id);
 
-            $transfer->update([
-                'status' => 'failed',
-                'is_completed' => false,
-            ]);
+                if ($transfer->status !== 'pending') {
+                    throw new \RuntimeException('Only pending Airtime-to-Cash requests can be rejected.');
+                }
+
+                $transfer->update([
+                    'status'       => 'failed',
+                    'is_completed' => false,
+                ]);
+
+                \App\Models\AdminActivityLog::track(
+                    'Airtime to Cash',
+                    "Rejected Airtime-to-Cash #{$transfer->id} for user #{$transfer->user_id}"
+                );
+            });
 
             return redirect()->back()->with('success', 'Transfer rejected successfully!');
+        } catch (\RuntimeException $e) {
+            return redirect()->back()->with('error', $e->getMessage());
         } catch (\Exception $e) {
             return redirect()->back()->with('error', 'Failed to reject transfer. Please try again.');
         }

@@ -37,7 +37,6 @@
         $excludeSupport = [];
         $excludeRewards = [];
         $excludeBanners = [];
-        $excludeEsim = [];
         $excludeRevenues = [];
         $excludeCrypto = [];
 
@@ -347,27 +346,6 @@
             <!-- ============================================================== -->
             <li class="side-nav-title mt-2">Products & Services</li>
 
-            @if ($hasAccess('manage flights'))
-                @php
-                    $isFlightsActive = request()->routeIs('admin.flights.*');
-                @endphp
-                <li class="side-nav-item">
-                    <a data-bs-toggle="collapse" href="#sidebarFlights"
-                       class="side-nav-link {{ $isFlightsActive ? '' : 'collapsed' }}"
-                       aria-expanded="{{ $isFlightsActive ? 'true' : 'false' }}"
-                       style="{{ $isFlightsActive ? 'color: #2563eb !important; font-weight: 650;' : '' }}">
-                        <i class="uil-plane" style="{{ $isFlightsActive ? 'color: #2563eb !important;' : '' }}"></i>
-                        <span> Flight Transactions </span>
-                        <span class="menu-arrow" style="{{ $isFlightsActive ? 'color: #3b82f6 !important;' : '' }}"></span>
-                    </a>
-                    <div class="collapse {{ $isFlightsActive ? 'show' : '' }}" id="sidebarFlights">
-                        <ul class="side-nav-second-level pt-1">
-                            <li><a href="{{ route('admin.flights.index') }}" style="{{ request()->routeIs('admin.flights.*') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">All Bookings</a></li>
-                        </ul>
-                    </div>
-                </li>
-            @endif
-
             @if ($hasAccess('manage fx conversions'))
                 <li class="side-nav-item">
                     <a href="{{ route('admin.conversions.index') }}"
@@ -379,9 +357,9 @@
                 </li>
             @endif
 
-            @if (!in_array($currApp, $excludeCards) && $hasAccess(['manage virtual cards', 'manage naira cards']))
+            @if (!in_array($currApp, $excludeCards) && $hasAccess(['manage virtual cards']))
                 @php
-                    $isCardsActive = request()->routeIs('settings.index', 'all.virtual.users', 'virtual.deletion.request', 'naira-cards.index');
+                    $isCardsActive = request()->routeIs('settings.index', 'all.virtual.users', 'virtual.deletion.request');
                 @endphp
                 <li class="side-nav-item">
                     <a data-bs-toggle="collapse" href="#sidebarCards"
@@ -397,33 +375,32 @@
                             <li><a href="{{ route('settings.index') }}" style="{{ request()->routeIs('settings.index') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">Virtual Card Config</a></li>
                             <li><a href="{{ route('all.virtual.users') }}" style="{{ request()->routeIs('all.virtual.users') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">Virtual Card Logs</a></li>
                             <li><a href="{{ route('virtual.deletion.request') }}" style="{{ request()->routeIs('virtual.deletion.request') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">Deletion Requests</a></li>
-                            <li><a href="{{ route('naira-cards.index') }}" style="{{ request()->routeIs('naira-cards.index') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">Naira Cards</a></li>
                         </ul>
                     </div>
                 </li>
             @endif
 
-{{--            @if (!in_array($currApp, $excludeCrypto) && $hasAccess(['manage crypto providers', 'view crypto transactions']))--}}
-{{--                @php--}}
-{{--                    $isCryptoActive = request()->routeIs('crypto.providers.add', 'crypto.transactions.view');--}}
-{{--                @endphp--}}
-{{--                <li class="side-nav-item">--}}
-{{--                    <a data-bs-toggle="collapse" href="#sidebarCrypto"--}}
-{{--                       class="side-nav-link {{ $isCryptoActive ? '' : 'collapsed' }}"--}}
-{{--                       aria-expanded="{{ $isCryptoActive ? 'true' : 'false' }}"--}}
-{{--                       style="{{ $isCryptoActive ? 'color: #2563eb !important; font-weight: 650;' : '' }}">--}}
-{{--                        <i class="uil-bitcoin" style="{{ $isCryptoActive ? 'color: #3b82f6 !important;' : '' }}"></i>--}}
-{{--                        <span> Crypto Assets </span>--}}
-{{--                        <span class="menu-arrow" style="{{ $isCryptoActive ? 'color: #3b82f6 !important;' : '' }}"></span>--}}
-{{--                    </a>--}}
-{{--                    <div class="collapse {{ $isCryptoActive ? 'show' : '' }}" id="sidebarCrypto">--}}
-{{--                        <ul class="side-nav-second-level pt-1">--}}
-{{--                            <li><a href="{{ route('crypto.providers.add') }}" style="{{ request()->routeIs('crypto.providers.add') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">Add Provider</a></li>--}}
-{{--                            <li><a href="{{ route('crypto.transactions.view') }}" style="{{ request()->routeIs('crypto.transactions.view') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">View Crypto Transactions</a></li>--}}
-{{--                        </ul>--}}
-{{--                    </div>--}}
-{{--                </li>--}}
-{{--            @endif--}}
+            @if (!in_array($currApp, $excludeCrypto) && $hasAccess(['manage crypto providers', 'view crypto transactions', 'manage settings']))
+                @php
+                    $isCryptoActive = request()->routeIs('crypto.providers.add', 'crypto.transactions.view');
+                @endphp
+                <li class="side-nav-item">
+                    <a data-bs-toggle="collapse" href="#sidebarCrypto"
+                       class="side-nav-link {{ $isCryptoActive ? '' : 'collapsed' }}"
+                       aria-expanded="{{ $isCryptoActive ? 'true' : 'false' }}"
+                       style="{{ $isCryptoActive ? 'color: #2563eb !important; font-weight: 650;' : '' }}">
+                        <i class="uil-bitcoin" style="{{ $isCryptoActive ? 'color: #3b82f6 !important;' : '' }}"></i>
+                        <span> Crypto Assets </span>
+                        <span class="menu-arrow" style="{{ $isCryptoActive ? 'color: #3b82f6 !important;' : '' }}"></span>
+                    </a>
+                    <div class="collapse {{ $isCryptoActive ? 'show' : '' }}" id="sidebarCrypto">
+                        <ul class="side-nav-second-level pt-1">
+                            <li><a href="{{ route('crypto.providers.add') }}" style="{{ request()->routeIs('crypto.providers.add') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">Add Provider</a></li>
+                            <li><a href="{{ route('crypto.transactions.view') }}" style="{{ request()->routeIs('crypto.transactions.view') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">View Crypto Transactions</a></li>
+                        </ul>
+                    </div>
+                </li>
+            @endif
 
             @if (!in_array($currApp, $excludeCards) && $hasAccess(['manage gift-cards', 'manage airtime to cash']))
                 @php
@@ -448,48 +425,6 @@
                     </div>
                 </li>
             @endif
-
-{{--            @if (!in_array($currApp, $excludeEsim) && $hasAccess('manage esim'))--}}
-{{--                <li class="side-nav-item">--}}
-{{--                    <a href="{{ route('esim.settings.index') }}"--}}
-{{--                       class="side-nav-link"--}}
-{{--                       style="{{ request()->routeIs('esim.settings.index') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">--}}
-{{--                        <i class="ri-sim-card-line" style="{{ request()->routeIs('esim.settings.index') ? 'color: #3b82f6 !important;' : '' }}"></i>--}}
-{{--                        <span> eSIM Management </span>--}}
-{{--                    </a>--}}
-{{--                </li>--}}
-{{--            @endif--}}
-
-            @if ($hasAccess('manage migrations'))
-                @php
-                    $isMigrationActive = request()->routeIs('migration_refunds');
-                @endphp
-                <li class="side-nav-item">
-                    <a data-bs-toggle="collapse" href="#sidebarMigration"
-                       class="side-nav-link {{ $isMigrationActive ? '' : 'collapsed' }}"
-                       aria-expanded="{{ $isMigrationActive ? 'true' : 'false' }}"
-                       style="{{ $isMigrationActive ? 'color: #3b82f6 !important; font-weight: 650;' : '' }}">
-                        <i class="uil-refresh" style="{{ $isMigrationActive ? 'color: #3b82f6 !important;' : '' }}"></i>
-                        <span> Migration Management </span>
-                        <span class="menu-arrow" style="{{ $isMigrationActive ? 'color: #3b82f6 !important;' : '' }}"></span>
-                    </a>
-                    <div class="collapse {{ $isMigrationActive ? 'show' : '' }}" id="sidebarMigration">
-                        <ul class="side-nav-second-level pt-1">
-                            <li><a href="{{ route('migration_refunds') }}" style="{{ request()->routeIs('migration_refunds') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">Refunded Users</a></li>
-                        </ul>
-                    </div>
-                </li>
-
-                <li class="side-nav-item">
-                    <a href="{{ route('admin.restricted-users.index') }}"
-                       class="side-nav-link"
-                       style="{{ request()->routeIs('admin.restricted-users.*') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">
-                        <i class="uil-user-exclamation" style="{{ request()->routeIs('admin.restricted-users.*') ? 'color: #3b82f6 !important;' : '' }}"></i>
-                        <span> Restricted Users </span>
-                    </a>
-                </li>
-            @endif
-
 
             <!-- ============================================================== -->
             <!-- 5. MARKETING & COMMUNICATIONS -->
@@ -580,11 +515,11 @@
                     </a>
                 </li>
                 <li class="side-nav-item">
-                    <a href="{{ route('delivery.fee') }}"
+                    <a href="{{ route('admin.providers.index') }}"
                        class="side-nav-link"
-                       style="{{ request()->routeIs('delivery.fee') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">
-                        <i class="uil-truck" style="{{ request()->routeIs('delivery.fee') ? 'color: #3b82f6 !important;' : '' }}"></i>
-                        <span> Delivery Fees </span>
+                       style="{{ request()->routeIs('admin.providers.*') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">
+                        <i class="uil-sliders-v-alt" style="{{ request()->routeIs('admin.providers.*') ? 'color: #3b82f6 !important;' : '' }}"></i>
+                        <span> Manage Providers </span>
                     </a>
                 </li>
                 <li class="side-nav-item">
@@ -593,23 +528,6 @@
                        style="{{ request()->routeIs('dollar_rate') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">
                         <i class="uil-dollar-sign-alt" style="{{ request()->routeIs('dollar_rate') ? 'color: #3b82f6 !important;' : '' }}"></i>
                         <span> Currency Rates </span>
-                    </a>
-                </li>
-{{--                <li class="side-nav-item">--}}
-{{--                    <a href="{{ route('all.epin.rate') }}"--}}
-{{--                       class="side-nav-link"--}}
-{{--                       style="{{ request()->routeIs('all.epin.rate') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">--}}
-{{--                        <i class="uil-ticket" style="{{ request()->routeIs('all.epin.rate') ? 'color: #3b82f6 !important;' : '' }}"></i>--}}
-{{--                        <span> E-Pin Rates </span>--}}
-{{--                    </a>--}}
-{{--                </li>--}}
-
-                <li class="side-nav-item">
-                    <a href="{{ route('set_preferred_provider') }}"
-                       class="side-nav-link"
-                       style="{{ request()->routeIs('set_preferred_provider') ? 'background: #eef2ff !important; color: #2563eb !important; border-radius: 5px; font-weight: 500;' : '' }}">
-                        <i class="uil-sliders-v-alt" style="{{ request()->routeIs('set_preferred_provider') ? 'color: #3b82f6 !important;' : '' }}"></i>
-                        <span> Preferred Provider </span>
                     </a>
                 </li>
                 <li class="side-nav-item">

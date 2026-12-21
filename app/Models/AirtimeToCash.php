@@ -11,7 +11,16 @@ class AirtimeToCash extends Model
 
     protected $table = 'airtime_to_cash';
 
-    protected  $guarded = [];
+    protected $fillable = [
+        'user_id',
+        'network_provider_id',
+        'network_provider',
+        'amount',
+        'file',
+        'message',
+        'status',
+        'is_completed',
+    ];
 
 
     protected $casts = [

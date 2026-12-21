@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 
 class Wallet extends Model
 {
@@ -49,34 +50,37 @@ class Wallet extends Model
     }
 
 
-    public static function credit_recipient(float $amount, int $receiverId): ?float
+    public static function credit_recipient(float|string $amount, int $receiverId): ?float
     {
-        $wallet = self::where('user_id', $receiverId)->first();
-
-        if (!$wallet) {
-            return null;
+        $normalizedAmount = number_format((float) $amount, 2, '.', '');
+        if (bccomp($normalizedAmount, '0.00', 2) <= 0) {
+            throw new \InvalidArgumentException('Credit amount must be greater than zero.');
         }
 
-        $wallet->amount += $amount;
-        $wallet->save();
+        return DB::transaction(function () use ($normalizedAmount, $receiverId) {
+            $wallet = self::where('user_id', $receiverId)->lockForUpdate()->first();
 
-        return $wallet->amount;
+            if (!$wallet) {
+                return null;
+            }
+
+            $currentBalance = number_format((float) $wallet->amount, 2, '.', '');
+            $wallet->amount = bcadd($currentBalance, $normalizedAmount, 2);
+            $wallet->save();
+
+            return (float) $wallet->amount;
+        });
     }
 
 
-    public static function add_to_wallet(float $amount): ?float
+    public static function add_to_wallet(float|string $amount): ?float
     {
         $user = Auth::user();
-        $wallet = self::where('user_id', $user->id)->first();
-
-        if (!$wallet) {
+        if (!$user) {
             return null;
         }
 
-        $wallet->amount += $amount;
-        $wallet->save();
-
-        return $wallet->amount;
+        return self::credit_recipient($amount, (int) $user->id);
     }
 
 

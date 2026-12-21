@@ -21,8 +21,8 @@ return new class extends Migration
      */
     public function down(): void
     {
-        Schema::table('beneficiary', function (Blueprint $table) {
-            //
+        Schema::table('beneficiaries', function (Blueprint $table) {
+            $table->dropColumn('data');
         });
     }
 };

@@ -59,11 +59,10 @@ class UserService
         }
 
         return match ($provider) {
-            'paystack' => (new PaystackService())->testPaystackCustomerCreation($validatedData),
             'nomba' => (new NombaService())->testNombaCustomerCreation($validatedData),
-            '9psb' => ['success' => true, 'data' => ['provider'=> '9psb']],
-            'safehaven' => ['success' => true, 'data' => ['provider'=> 'safehaven']],
-            default =>   (null)
+            'safehaven' => ['success' => true, 'data' => ['provider' => 'safehaven']],
+            'korapay' => ['success' => true, 'data' => ['provider' => 'korapay']],
+            default => null
         };
     }
 
@@ -79,15 +78,8 @@ class UserService
         }
 
         switch ($provider) {
-            case 'paystack':
-                $result = $this->handlePaystackCustomer($paymentResult, $user->id);
-                if (!$result['status']) {
-                    throw new \Exception('Failed to create account please try again');
-                }
-                return ['success' => true, 'provider' => 'paystack'];
-
             case 'nomba':
-                $accountTrigger =  Settings::get('nomba_account_trigger', 'tier_1');
+                $accountTrigger = Settings::get('nomba_account_trigger', 'tier_1');
                 # Silently skip account creation if deferred to Tier 1 KYC verification
                 if ($accountTrigger === 'tier_1') {
                     return ['success' => true, 'provider' => 'nomba'];
@@ -98,36 +90,16 @@ class UserService
                 }
                 return ['success' => true, 'provider' => 'nomba'];
 
-            case '9psb':
-                return ['success' => true, 'provider' => '9psb'];
-
-
             case 'safehaven':
-             return ['success' => true, 'provider' => 'safehaven'];
+                return ['success' => true, 'provider' => 'safehaven'];
 
+            case 'korapay':
+                // KoraPay NGN Virtual Bank Account is provisioned upon Tier 1 BVN verification
+                return ['success' => true, 'provider' => 'korapay'];
 
             default:
                 throw new \Exception("Unsupported payment provider: {$provider}");
         }
-    }
-
-
-
-
-    private function handlePaystackCustomer(array $paystackData, $userId)
-    {
-        $paystackService = new PaystackService();
-        $customer = $paystackService->saveCustomer($paystackData, $userId);
-        $dedicatedAccountResult = $paystackService->createDedicatedAccount($customer->customer_code, $userId);
-        $response = $dedicatedAccountResult->getData(true);
-
-        if (!$response['status']) {
-            Log::warning('Customer created but dedicated account failed', [
-                'customer_code' => $customer->customer_code,
-                'error' => $response['message']
-            ]);
-        }
-        return $response;
     }
 
 

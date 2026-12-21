@@ -39,7 +39,7 @@ class RouteServiceProvider extends ServiceProvider
                 return Limit::perMinute(10);
             });
 
-            if (in_array($environment, ['staging', 'production', 'local', 'testing'])) {
+            if (in_array($environment, ['staging', 'stagging', 'production', 'local', 'testing'])) {
                 Route::middleware('web')
                     ->group(base_path('routes/admin.php'));
             }
@@ -73,7 +73,7 @@ class RouteServiceProvider extends ServiceProvider
     {
         return match (app()->environment()) {
             'local' => 'admin.test',
-            'staging', 'production' => env('ADMIN_DOMAIN', null),
+            'staging', 'stagging', 'production' => config('app.admin_domain') !== 'admin.test' ? config('app.admin_domain') : null,
             default => null,
         };
     }

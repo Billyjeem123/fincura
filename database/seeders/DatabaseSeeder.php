@@ -16,14 +16,11 @@ class DatabaseSeeder extends Seeder
     {
         $this->call([
             AdminSeeder::class,
-//            AirportSeeder::class,
             NetworkProviderSeeder::class,
             PermissionSeeder::class,
             TierSeeder::class,
             RoleSeeder::class,
             TransactionFeeSeeder::class,
-            EpinRateSeeder::class,
-            EpinProviderSeeder::class
         ]);
     }
 

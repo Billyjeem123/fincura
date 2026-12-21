@@ -45,16 +45,7 @@ class AdminWalletTransactionController extends Controller
             }
 
             $reference = Utility::txRef("in-app", "system");
-
-//            $this->checkTransactionLimits($user, $validated['amount']);
-
-
-            # Step 3: Begin transaction
-            DB::beginTransaction();
-
-            # Step 4: Update wallet balance
-            $amount = $validated['amount'];
-            $amount_before = $user->wallet->amount;
+            $amount = number_format((float) $validated['amount'], 2, '.', '');
             $transaction_type = $validated['transaction_type'];
 
             $type = $transaction_type === 'credit' ? 'admin_credit' : 'admin_debit';
@@ -62,8 +53,18 @@ class AdminWalletTransactionController extends Controller
                 ? 'Manual credit by admin to user wallet'
                 : 'Manual debit by admin from user wallet';
 
-            $this->applyWalletTransaction($user->wallet, $amount, $transaction_type);
-            $amount_after = $user->wallet->fresh()->amount;
+            # Step 3: Lock wallet INSIDE transaction and mutate with bcmath
+            DB::beginTransaction();
+
+            $lockedWallet = \App\Models\Wallet::where('user_id', $user->id)->lockForUpdate()->first();
+            if (!$lockedWallet) {
+                DB::rollBack();
+                return back()->with('error', 'User wallet not found.');
+            }
+
+            $amount_before = number_format((float) $lockedWallet->amount, 2, '.', '');
+            $amount_after = $this->applyWalletTransaction($lockedWallet, $amount, $transaction_type);
+            $user->setRelation('wallet', $lockedWallet);
 
             # Step 5: Create transaction log
             $log = $this->logTransaction($user, $validated, $amount, $amount_before, $amount_after, $transaction_type, $reference);
@@ -72,31 +73,34 @@ class AdminWalletTransactionController extends Controller
             $baseTrackingData = [
                 'user_id' => $user->id,
                 'transaction_id' => $log->id,
-                'amount' => $user->wallet->amount,
+                'amount' => $amount,
                 'provider' => 'admin_in_app_wallet_credit',
-                'reference' => $reference ,
-                'webhook_event' => "sucessful",
+                'reference' => $reference,
+                'webhook_event' => 'successful',
                 'ip' => request()->ip(),
                 'processed_at' => now()->toISOString(),
             ];
 
-
             $this->tracker->track($type, $defaultDescription, $baseTrackingData);
             AdminActivityLog::track(
                 'Wallet',
-                "Funded wallet for {$user->first_name} {$user->last_name}"
+                ucfirst($transaction_type) . "ed ₦{$amount} on wallet for {$user->first_name} {$user->last_name}"
             );
 
-            # Step 7: Notify user
-            $user->notify(new AdminWalletFundedNotification(
-                $user,
-                $amount,
-                $transaction_type,
-                $reference,
-                $validated['description']
-            ));
-
             DB::commit();
+
+            # Step 7: Notify user AFTER transaction commits
+            try {
+                $user->notify(new AdminWalletFundedNotification(
+                    $user,
+                    $amount,
+                    $transaction_type,
+                    $reference,
+                    $validated['description']
+                ));
+            } catch (\Throwable $notifyEx) {
+                Log::warning('Admin wallet notification failed after commit: ' . $notifyEx->getMessage());
+            }
 
             return back()->with('success', 'Wallet successfully ' . $transaction_type . 'ed.');
         } catch (\Exception $e) {
@@ -162,19 +166,31 @@ class AdminWalletTransactionController extends Controller
         return User::with('wallet')->findOrFail($userId);
     }
 
-# Apply the wallet operation (credit or debit)
-    private function applyWalletTransaction($wallet, $amount, $type)
+# Apply the wallet operation (credit or debit) using decimal-safe bcmath under row lock
+    private function applyWalletTransaction($wallet, string $amount, string $type): string
     {
-        if ($type === 'credit') {
-            $wallet->amount += $amount;
-        } elseif ($type === 'debit') {
-            if ($wallet->amount < $amount) {
-                throw new \Exception('Insufficient wallet balance.');
-            }
-            $wallet->amount -= $amount;
+        $current = number_format((float) $wallet->amount, 2, '.', '');
+        $delta = number_format((float) $amount, 2, '.', '');
+
+        if (bccomp($delta, '0.00', 2) <= 0) {
+            throw new \Exception('Transaction amount must be greater than zero.');
         }
 
+        if ($type === 'credit') {
+            $next = bcadd($current, $delta, 2);
+        } elseif ($type === 'debit') {
+            if (bccomp($current, $delta, 2) < 0) {
+                throw new \Exception('Insufficient wallet balance.');
+            }
+            $next = bcsub($current, $delta, 2);
+        } else {
+            throw new \Exception('Unsupported transaction type.');
+        }
+
+        $wallet->amount = $next;
         $wallet->save();
+
+        return $next;
     }
 
 # Log the transaction details

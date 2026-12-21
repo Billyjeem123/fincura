@@ -14,28 +14,13 @@ class TransactionFeeSeeder extends Seeder
     public function run(): void
     {
         $transactionFees = [
-
-            [
-                'provider' => 'system',
-                'type' => 'epin_permit',
-                'min' => 1000,
-                'max' => 0,
-                'fee' => 0,
-            ],
-            [
-                'provider' => 'system',
-                'type' => 'physical_card',
-                'min' => 2500,
-                'max' => 0,
-                'fee' => 0,
-            ],
             [
                 'provider' => 'system',
                 'type' => 'virtual_card',
                 'min' => 2000,
                 'max' => 0,
                 'fee' => 0,
-            ]
+            ],
         ];
 
         foreach ($transactionFees as $transactionFee) {

@@ -43,7 +43,7 @@ class SafeHavenApiService
         $now = time();
 
         $payload = [
-            'iss' => getenv('APP_URL'),
+            'iss' => config('app.url'),
             'sub' => $this->clientId,
             'aud' => $this->baseUrl,
             'iat' => $now,

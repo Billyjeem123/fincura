@@ -1,181 +1,170 @@
-name: Deploy
+name: Fincura CI/CD (Stagging & Production)
 
 on:
   push:
     branches:
-      - master      # Bilpay staging/dev (FTP)
-      - davypay     # DavyPay production (SSH)
-      - zappapay    # ZappaPay production (SSH)
-      - billvault   # BillVault production (SSH)
-      - fincura   # Fincura production (SSH)
-      - kobo   # Fincura production (SSH)
+      - stagging   # Deploys ONLY to https://stagging.fincurang.com/
+      - master     # Deploys ONLY to https://prod.fincurang.com/
+  pull_request:
+    branches:
+      - master     # Runs tests on PRs from stagging -> master BEFORE merge
+
+# Prevent overlapping deployments to the same environment while never cancelling an in-flight deploy
+concurrency:
+  group: fincura-deploy-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Deploy
+  # =========================================================================
+  # STAGE 1: Automated Security & Financial-Integrity Gate
+  # If any test fails, deployment is blocked so live/stagging is never broken.
+  # =========================================================================
+  test:
+    name: Security & Regression Tests
     runs-on: ubuntu-latest
 
     steps:
-      - name: 🚀 Start Deployment
-        run: echo "Starting deployment process...."
+      - uses: actions/checkout@v4
 
-      - uses: actions/checkout@v3
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: bcmath, curl, dom, fileinfo, json, mbstring, openssl, pdo, pdo_mysql, pdo_sqlite, sqlite3, tokenizer, xml, zip, zlib
+          coverage: none
 
-      - name: 🔹 Display Deployment Branch
-        run: echo "Deploying to '${{ github.ref_name }}' branch"
+      - name: Install Composer Dependencies
+        run: composer install --no-interaction --prefer-dist --optimize-autoloader --ignore-platform-req=ext-http
 
-      - name: ⚙️ Set Deployment Info Based on Branch
+      - name: Prepare Isolated Test Environment
         run: |
-          echo "Setting credentials and path for branch: ${{ github.ref_name }}"
+          cp .env.example .env
+          php artisan key:generate --ansi
 
-          # MASTER BRANCH - Bilpay Staging (FTP)
-          if [ "${{ github.ref_name }}" == "master" ]; then
-            echo "DEPLOY_METHOD=ftp" >> $GITHUB_ENV
-            echo "FTP_SERVER=${{ secrets.DEV_SSH_HOST }}" >> $GITHUB_ENV
-            echo "FTP_USERNAME=${{ secrets.DEV_SSH_USER }}" >> $GITHUB_ENV
-            echo "FTP_PASSWORD=${{ secrets.DEV_SSH_PASSWORD }}" >> $GITHUB_ENV
-            echo "FTP_TARGET_DIR=billia.smartrobtech.co.uk/billia/" >> $GITHUB_ENV
-            echo "BRAND_NAME=Bilpay Staging" >> $GITHUB_ENV
+      - name: Run Fincura Security, KoraPay & Financial-Integrity Suite
+        run: |
+          php artisan test \
+            tests/Feature/FincuraSecurityAndProviderTest.php \
+            tests/Feature/KoraPayIntegrationTest.php \
+            tests/Feature/FincuraFinancialIntegrityRegressionTest.php
 
-          # DAVYPAY BRANCH - DavyPay Production (SSH)
-          elif [ "${{ github.ref_name }}" == "davypay" ]; then
-            echo "DEPLOY_METHOD=ssh" >> $GITHUB_ENV
-            echo "DEPLOY_HOST=${{ secrets.DAVYPAY_SSH_HOST }}" >> $GITHUB_ENV
-            echo "DEPLOY_USER=${{ secrets.DAVYPAY_SSH_USER }}" >> $GITHUB_ENV
-            echo "DEPLOY_PORT=22" >> $GITHUB_ENV
-            echo "DEPLOY_PATH=/home/wwwdavyp/api.davypay.com" >> $GITHUB_ENV
-            echo "BRAND_NAME=DavyPay" >> $GITHUB_ENV
+  # =========================================================================
+  # STAGE 2: Branch-Isolated Atomic SSH Deployment
+  # - stagging -> /home/fineeiif/stagging.fincurang.com (https://stagging.fincurang.com/)
+  # - master   -> /home/fineeiif/prod.fincurang.com     (https://prod.fincurang.com/)
+  # =========================================================================
+  deploy:
+    name: Deploy (${{ github.ref_name }})
+    needs: test
+    if: github.event_name == 'push' && (github.ref_name == 'stagging' || github.ref_name == 'master')
+    runs-on: ubuntu-latest
 
-          # ZAPPAPAY BRANCH - ZappaPay Production (SSH)
-          elif [ "${{ github.ref_name }}" == "zappapay" ]; then
-            echo "DEPLOY_METHOD=ssh" >> $GITHUB_ENV
-            echo "DEPLOY_HOST=${{ secrets.ZAPPAPAY_SSH_HOST }}" >> $GITHUB_ENV
-            echo "DEPLOY_USER=${{ secrets.ZAPPAPAY_SSH_USER }}" >> $GITHUB_ENV
-            echo "DEPLOY_PORT=22" >> $GITHUB_ENV
-            echo "DEPLOY_PATH=/home/myzappap/api.myzappapay.com" >> $GITHUB_ENV
-            echo "BRAND_NAME=ZappaPay" >> $GITHUB_ENV
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
-          # BILLVAULT BRANCH - BillVault Production (FTP)
-          elif [ "${{ github.ref_name }}" == "billvault" ]; then
-            echo "DEPLOY_METHOD=ssh" >> $GITHUB_ENV
-            echo "DEPLOY_HOST=${{ secrets.BILLVAULT_SSH_HOST }}" >> $GITHUB_ENV
-            echo "DEPLOY_PORT=22" >> $GITHUB_ENV
-            echo "DEPLOY_USER=${{ secrets.BILLVAULT_SSH_USER }}" >> $GITHUB_ENV
-            echo "DEPLOY_PATH=/home/billvaul/prod.billvault.org" >> $GITHUB_ENV
-            echo "BRAND_NAME=Billvault" >> $GITHUB_ENV
-
-
-          # Kobo BRANCH - Kobo Production (FTP)
-          elif [ "${{ github.ref_name }}" == "kobo" ]; then
-            echo "DEPLOY_METHOD=ssh" >> $GITHUB_ENV
-            echo "DEPLOY_HOST=${{ secrets.KOBO_SSH_HOST }}" >> $GITHUB_ENV
-            echo "DEPLOY_PORT=21098" >> $GITHUB_ENV
-            echo "DEPLOY_USER=${{ secrets.KOBO_SSH_USER }}" >> $GITHUB_ENV
-            echo "DEPLOY_PATH=/home/koboytnv/admin.kobovault.com" >> $GITHUB_ENV
-            echo "BRAND_NAME=Kobo" >> $GITHUB_ENV
-
-
-          # FINCURA BRANCH - Fincura Production (SSH)
-          elif [ "${{ github.ref_name }}" == "fincura" ]; then
-           echo "DEPLOY_METHOD=ssh" >> $GITHUB_ENV
+      - name: Resolve Environment Target
+        run: |
+          if [ "${{ github.ref_name }}" = "stagging" ]; then
+            echo "ENV_LABEL=Fincura Stagging (https://stagging.fincurang.com/)" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.FINCURA_STAGGING_SSH_HOST || secrets.FINCURA_SSH_HOST }}" >> $GITHUB_ENV
+            echo "DEPLOY_USER=${{ secrets.FINCURA_STAGGING_SSH_USER || secrets.FINCURA_SSH_USER }}" >> $GITHUB_ENV
+            echo "DEPLOY_PORT=${{ secrets.FINCURA_STAGGING_SSH_PORT || '21098' }}" >> $GITHUB_ENV
+            echo "DEPLOY_PATH=${{ secrets.FINCURA_STAGGING_DEPLOY_PATH || '/home/fineeiif/stagging.fincurang.com' }}" >> $GITHUB_ENV
+          elif [ "${{ github.ref_name }}" = "master" ]; then
+            echo "ENV_LABEL=Fincura Production (https://prod.fincurang.com/)" >> $GITHUB_ENV
             echo "DEPLOY_HOST=${{ secrets.FINCURA_SSH_HOST }}" >> $GITHUB_ENV
-            echo "DEPLOY_PORT=21098" >> $GITHUB_ENV
             echo "DEPLOY_USER=${{ secrets.FINCURA_SSH_USER }}" >> $GITHUB_ENV
+            echo "DEPLOY_PORT=${{ secrets.FINCURA_SSH_PORT || '21098' }}" >> $GITHUB_ENV
             echo "DEPLOY_PATH=/home/fineeiif/prod.fincurang.com" >> $GITHUB_ENV
-            echo "BRAND_NAME=Fincura" >> $GITHUB_ENV
-
-
-
           else
-            echo "❌ Unknown branch, skipping deployment"
+            echo "Unsupported branch: ${{ github.ref_name }}"
             exit 1
           fi
 
-      - name: 📍 Show Deployment Target
-        run: |
-          echo "Deploying ${{ env.BRAND_NAME }} using ${{ env.DEPLOY_METHOD }}"
-          if [ "${{ env.DEPLOY_METHOD }}" == "ftp" ]; then
-            echo "  FTP Server: ${{ env.FTP_SERVER }}"
-            echo "  Target Dir: ${{ env.FTP_TARGET_DIR }}"
-          else
-            echo "  SSH Host: ${{ env.DEPLOY_HOST }}"
-            echo "  SSH User: ${{ env.DEPLOY_USER }}"
-            echo "  Deploy Path: ${{ env.DEPLOY_PATH }}"
-          fi
-
-      # ==== FTP DEPLOYMENT (for master and billvault branches) ====
-      - name: 📦 Deploy via FTP
-        if: env.DEPLOY_METHOD == 'ftp'
-        uses: SamKirkland/FTP-Deploy-Action@v4.3.4
+      - name: Setup PHP & Install Production Vendor Dependencies
+        uses: shivammathur/setup-php@v2
         with:
-          server: ${{ env.FTP_SERVER }}
-          username: ${{ env.FTP_USERNAME }}
-          password: ${{ env.FTP_PASSWORD }}
-          protocol: ftps
-          port: 21
-          server-dir: ${{ env.FTP_TARGET_DIR }}
-          local-dir: ./
-          exclude: |
-            **/.git*
-            **/.git*/**
-            **/node_modules/**
-            .env
-            .env.*
-            storage/logs/**
-            storage/keys/**
-            bootstrap/cache/**
-            tests/**
-            public/billy.php
-            kyc.php
-            test.php
-            test-former.php
+          php-version: '8.2'
+          extensions: bcmath, curl, mbstring, xml, zip, zlib
+          coverage: none
 
-      # ==== SSH DEPLOYMENT (for davypay and zappapay branches) ====
-      - name: 🕵️‍♂️ Check if Migration Files Changed
-        if: env.DEPLOY_METHOD == 'ssh'
-        id: migration-check
+      - name: Install Production Composer Packages (No Dev)
+        run: composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader --ignore-platform-req=ext-http
+
+      - name: Detect Database Migration Changes
         run: |
-          git fetch origin ${{ github.ref_name }} || true
-          if git diff --name-only ${{ github.event.before }} ${{ github.sha }} | grep -qE '^database/migrations/'; then
+          if [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ] || \
+             git diff --name-only ${{ github.event.before }} ${{ github.sha }} | grep -qE '^database/migrations/'; then
             echo "MIGRATION_CHANGED=true" >> $GITHUB_ENV
           else
             echo "MIGRATION_CHANGED=false" >> $GITHUB_ENV
           fi
 
-      - name: 📦 Upload Files via SCP
-        if: env.DEPLOY_METHOD == 'ssh'
-        uses: appleboy/scp-action@v0.1.4
-        with:
-          host: ${{ env.DEPLOY_HOST }}
-          username: ${{ env.DEPLOY_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          port: ${{ env.DEPLOY_PORT }}
-          source: "."
-          target: ${{ env.DEPLOY_PATH }}
-          rm: false
+      - name: Package Clean Release Archive (Protects Server .env, Keys & Storage)
+        run: |
+          tar -czf fincura-release.tar.gz \
+            --exclude='fincura-release.tar.gz' \
+            --exclude='.git' \
+            --exclude='.git/*' \
+            --exclude='.github' \
+            --exclude='.idea' \
+            --exclude='.env' \
+            --exclude='.env.*' \
+            --exclude='.phpunit*' \
+            --exclude='tests' \
+            --exclude='docs' \
+            --exclude='node_modules' \
+            --exclude='storage/*' \
+            --exclude='bootstrap/cache/*.php' \
+            --exclude='config/firebase.json' \
+            .
 
-      - name: 🔧 Run Post-Deploy Commands on Server
-        if: env.DEPLOY_METHOD == 'ssh'
-        uses: appleboy/ssh-action@v1.0.0
+      - name: Upload Release Archive via SCP
+        uses: appleboy/scp-action@v0.1.7
         with:
           host: ${{ env.DEPLOY_HOST }}
           username: ${{ env.DEPLOY_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          key: ${{ secrets.FINCURA_SSH_PRIVATE_KEY || secrets.SSH_PRIVATE_KEY }}
+          port: ${{ env.DEPLOY_PORT }}
+          source: "fincura-release.tar.gz"
+          target: "${{ env.DEPLOY_PATH }}"
+
+      - name: Extract Release & Reload Caches Zero-Disruption via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ env.DEPLOY_HOST }}
+          username: ${{ env.DEPLOY_USER }}
+          key: ${{ secrets.FINCURA_SSH_PRIVATE_KEY || secrets.SSH_PRIVATE_KEY }}
           port: ${{ env.DEPLOY_PORT }}
           script: |
+            set -e
+            mkdir -p ${{ env.DEPLOY_PATH }}
             cd ${{ env.DEPLOY_PATH }}
-            rm -rf public/billy.php kyc.php test.php test-former.php
-            [ -f .env ] && chmod 600 .env
-            [ -d storage/keys ] && chmod -R 700 storage/keys
-            php artisan optimize:clear
 
+            # Ensure persistent runtime directories exist on first stagging deploy without touching existing files
+            mkdir -p storage/app/public storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs storage/keys bootstrap/cache
+
+            # Extract release atomically over application code (.env, storage/*, config/firebase.json are excluded)
+            tar -xzf fincura-release.tar.gz
+            rm -f fincura-release.tar.gz
+
+            # Lock down sensitive server files
+            [ -f .env ] && chmod 600 .env
+            [ -f config/firebase.json ] && chmod 600 config/firebase.json
+            [ -d storage/keys ] && chmod -R 700 storage/keys
+
+            # Run migrations only when migration files changed (or on initial stagging setup)
             if [ "${{ env.MIGRATION_CHANGED }}" = "true" ]; then
-              echo "🚨 Migration files changed — running migrations..."
+              echo "Running database migrations on ${{ env.ENV_LABEL }}..."
               php artisan migrate --force
-            else
-              echo "✅ No migration changes detected. Skipping migrations."
             fi
 
+            # Rebuild Laravel caches atomically & gracefully signal queue workers
+            php artisan config:cache
+            php artisan route:cache
+            php artisan view:cache
+            php artisan queue:restart
 
-      - name: ✅ Deployment Status
-        run: echo "Deployment of ${{ env.BRAND_NAME }} to '${{ github.ref_name }}' completed successfully!"
+            echo "Successfully deployed ${{ env.ENV_LABEL }} at commit ${{ github.sha }}"

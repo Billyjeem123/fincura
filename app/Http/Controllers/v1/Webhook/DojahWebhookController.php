@@ -17,7 +17,6 @@ use App\Notifications\TierOneUpgradeNotification;
 use App\Notifications\TierThreeUpgradeNotifcation;
 use App\Notifications\TierTwoUpgradeNotifcation;
 use App\Services\ImageUrlConverter;
-use App\Services\NinePSBKYCVerificationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
@@ -37,16 +36,23 @@ class DojahWebhookController extends Controller
     public function dojahWebhook(Request $request)
     {
         try {
-            $payload = $request->all();
-            KycLogger::log("dojah webhook received", $payload);
-
-            $provider = Utility::getSetting('preferred_provider');
-
-            if ($provider === "9psb") {
-                 $new  = new NinePSBKYCVerificationService();
-                  return  $new->processKYC($payload);
-
+            // Fail-closed webhook authentication (HMAC-SHA256 or shared secret)
+            $secret = (string) (config('services.dojah.webhook_secret') ?: config('services.dojah.sec_key', ''));
+            if ($secret === '') {
+                KycLogger::log('Dojah webhook rejected: webhook secret not configured', ['ip' => $request->ip()]);
+                return response()->json(['status' => false, 'message' => 'Webhook secret not configured'], 401);
             }
+
+            $providedSignature = (string) ($request->header('X-Dojah-Signature') ?? $request->header('X-Webhook-Signature') ?? '');
+            $expectedSignature = hash_hmac('sha256', $request->getContent(), $secret);
+
+            if ($providedSignature === '' || !hash_equals($expectedSignature, $providedSignature)) {
+                KycLogger::log('Dojah webhook rejected: invalid or missing signature', ['ip' => $request->ip()]);
+                return response()->json(['status' => false, 'message' => 'Unauthorized webhook'], 401);
+            }
+
+            $payload = $request->all();
+            KycLogger::log("dojah webhook received", ['event' => $payload['verification_status'] ?? null]);
 
             $metadata = $payload['metadata'] ?? [];
             $data = $payload['data'] ?? [];
@@ -124,12 +130,19 @@ class DojahWebhookController extends Controller
 
     public function createVerifiedPaymentAccount($user, $validatedData): void
     {
-        $preferredProvider = strtolower( Settings::get('preferred_provider'));
-        $accountTrigger =  Settings::get('nomba_account_trigger', 'tier_1');
+        $preferredProvider = strtolower((string) Settings::get('preferred_provider', 'safehaven'));
+        $accountTrigger = Settings::get('nomba_account_trigger', 'tier_1');
 
-        #Only fire the event if Nomba is active AND configured to generate at Tier 1 / KYC verification
+        // Nomba virtual account provisioning on Tier 1 KYC verification
         if ($preferredProvider === 'nomba' && $accountTrigger === 'tier_1') {
             event(new UserVerifiedForNomba($user, $validatedData));
+        }
+
+        // KoraPay NGN Virtual Bank Account provisioning on Tier 1 BVN verification
+        if ($preferredProvider === 'korapay') {
+            $bvn = $validatedData['bvn'] ?? $validatedData['bvn_number'] ?? null;
+            $nin = $validatedData['nin'] ?? null;
+            \App\Jobs\CreateKoraPayVirtualAccountJob::dispatch($user, $bvn, $nin);
         }
     }
 

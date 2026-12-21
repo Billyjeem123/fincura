@@ -3,7 +3,6 @@
 namespace App\Services;
 
 use App\Helpers\Utility;
-use App\Http\Controllers\v1\Betting\BettingController;
 use App\Http\Controllers\v1\Betting\NCWalletController;
 use App\Models\PaymentServiceCharges;
 use App\Models\Settings;
@@ -22,9 +21,7 @@ class BettingVendingService
      * Classes are NOT instantiated on boot — resolved lazily on demand.
      */
     private const BETTING_SERVICES = [
-        'ncwallet'  => NCWalletController::class,
-        'redbiller' => BettingController::class,
-        '9psb'      => NinePSBBILLService::class,
+        'ncwallet' => NCWalletController::class,
     ];
 
     public function __construct()

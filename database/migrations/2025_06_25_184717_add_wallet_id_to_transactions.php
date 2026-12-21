@@ -22,8 +22,10 @@ return new class extends Migration
      */
     public function down(): void
     {
-        Schema::table('transactions', function (Blueprint $table) {
-            //
-        });
+        if (Schema::hasColumn('transaction_logs', 'wallet_id')) {
+            Schema::table('transaction_logs', function (Blueprint $table) {
+                $table->dropConstrainedForeignId('wallet_id');
+            });
+        }
     }
 };

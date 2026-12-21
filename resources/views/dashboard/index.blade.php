@@ -19,46 +19,6 @@
         </div>
     </div>
 
-    <!-- Wakanow Balance Modal -->
-    <div id="wakanowBalanceModal" class="modal fade" tabindex="-1" role="dialog" aria-labelledby="wakanowModalLabel" aria-hidden="true">
-        <div class="modal-dialog modal-dialog-centered">
-            <div class="modal-content border-0 shadow-lg rounded-4">
-                <div class="modal-header border-bottom-0 pb-0 pt-4 px-4">
-                    <h5 class="modal-title fw-bold text-dark" id="wakanowModalLabel">
-                        <i class="uil-plane-departure text-info me-1"></i> Wakanow Wallet Balance
-                    </h5>
-                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-                </div>
-                <div class="modal-body text-center py-4 px-4">
-                    <div id="balanceLoading" style="display: none;">
-                        <div class="spinner-border text-info" role="status">
-                            <span class="visually-hidden">Loading...</span>
-                        </div>
-                        <p class="text-muted mt-2 mb-0">Fetching live balance...</p>
-                    </div>
-                    <div id="balanceContent" style="display: none;">
-                        <span class="badge bg-soft-success text-success rounded-pill px-3 py-1 mb-2">Current Balance</span>
-                        <h1 class="text-dark fw-bold mb-2 tabular-nums" id="balanceAmount">₦0.00</h1>
-                        <p class="text-muted small mb-1" id="balanceMeta"></p>
-                        <p class="text-muted small mb-0" id="cacheStatus"></p>
-                    </div>
-                    <div id="balanceError" style="display: none;">
-                        <div class="mx-auto mb-2 d-flex align-items-center justify-content-center rounded-circle bg-soft-danger text-danger" style="width: 64px; height: 64px; font-size: 32px;">
-                            <i class="uil-exclamation-circle"></i>
-                        </div>
-                        <p class="text-danger fw-medium mt-2 mb-0" id="errorMessage">Error fetching balance</p>
-                    </div>
-                </div>
-                <div class="modal-footer border-top-0 pt-0 pb-4 px-4 justify-content-between">
-                    <button type="button" class="btn btn-light border rounded-3 px-3" data-bs-dismiss="modal">Close</button>
-                    <button type="button" class="btn btn-info text-white rounded-3 px-3 fw-semibold" id="refreshBalanceBtn">
-                        <i class="uil-sync me-1"></i> Refresh
-                    </button>
-                </div>
-            </div>
-        </div>
-    </div>
-
     <!-- Begin page -->
     <div class="wrapper">
         <div class="content-page">
@@ -146,29 +106,6 @@
                                     </div>
                                 </div>
                             </div>
-
-                            @php $appsWithModal = ['BillVault']; @endphp
-                            @if (in_array(config('app.name'), $appsWithModal))
-                                <div class="col-12 col-sm-6 col-xl-3">
-                                    <div class="card dash-metric-card border-0 shadow-sm h-100 accent-info">
-                                        <div class="card-body p-3 p-sm-4 d-flex flex-column justify-content-between">
-                                            <div>
-                                                <div class="d-flex align-items-start justify-content-between gap-2 mb-2">
-                                                    <div class="text-xs fw-bold text-info text-uppercase">Wakanow Wallet</div>
-                                                    <button type="button" class="btn btn-sm btn-soft-info rounded-3 px-2 py-1" id="checkBalanceBtn" title="Check Wakanow Balance">
-                                                        <i class="uil-sync me-1"></i> Check
-                                                    </button>
-                                                </div>
-                                                <div class="h4 fw-bold text-dark mb-1 tabular-nums" id="wakanowBalanceDisplay">₦0.00</div>
-                                                <p class="text-muted small mb-2">Flight provider wallet</p>
-                                            </div>
-                                            <div>
-                                                <span class="badge bg-soft-info text-info rounded-pill" id="wakanowCacheBadge" style="display:none;">Cached</span>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-                            @endif
 
                             <div class="col-12 col-sm-6 col-xl-3">
                                 <div class="card dash-metric-card border-0 shadow-sm h-100 accent-success">
@@ -396,95 +333,5 @@
         setInterval(function() {
             location.reload();
         }, 300000);
-
-        // Wakanow Wallet Balance Check Script
-        document.addEventListener('DOMContentLoaded', () => {
-            const nairaSymbol = '\u20A6';
-            const balanceUrl = "{{ route('admin.wakanow.balance') }}";
-            const checkBalanceBtn = document.getElementById('checkBalanceBtn');
-            const refreshBalanceBtn = document.getElementById('refreshBalanceBtn');
-            const wakanowBalanceModalEl = document.getElementById('wakanowBalanceModal');
-            let wakanowBalanceModal = null;
-            const wakanowBalanceDisplay = document.getElementById('wakanowBalanceDisplay');
-            const wakanowCacheBadge = document.getElementById('wakanowCacheBadge');
-
-            const getModal = () => {
-                if (wakanowBalanceModal) return wakanowBalanceModal;
-                const bootstrapObj = window.bootstrap || (typeof bootstrap !== 'undefined' ? bootstrap : null);
-                if (wakanowBalanceModalEl && bootstrapObj && typeof bootstrapObj.Modal === 'function') {
-                    wakanowBalanceModal = new bootstrapObj.Modal(wakanowBalanceModalEl);
-                }
-                return wakanowBalanceModal;
-            };
-
-            function formatNaira(amount) {
-                return nairaSymbol + new Intl.NumberFormat('en-NG', {
-                    minimumFractionDigits: 2,
-                    maximumFractionDigits: 2
-                }).format(parseFloat(amount || 0));
-            }
-
-            function updateCard(balance, cached = false) {
-                if (wakanowBalanceDisplay) {
-                    wakanowBalanceDisplay.textContent = formatNaira(balance);
-                }
-                if (wakanowCacheBadge) {
-                    wakanowCacheBadge.style.display = 'inline-block';
-                    wakanowCacheBadge.textContent = cached ? 'Cached' : 'Live';
-                }
-            }
-
-            function fetchWakanowBalance() {
-                if (!wakanowBalanceDisplay) return;
-                showLoading(true);
-
-                fetch(balanceUrl)
-                    .then(response => response.json())
-                    .then(data => {
-                        showLoading(false);
-                        if (data.success) {
-                            updateCard(data.balance, data.cached);
-                            document.getElementById('balanceAmount').textContent = formatNaira(data.balance);
-                            document.getElementById('balanceMeta').textContent = 'Last updated: ' + new Date().toLocaleTimeString();
-                            document.getElementById('cacheStatus').textContent = data.cached ? '(Cached)' : '(Fresh from API)';
-                            showContent('balanceContent');
-                        } else {
-                            document.getElementById('errorMessage').textContent = data.message || 'Failed to fetch balance';
-                            showContent('balanceError');
-                        }
-                    })
-                    .catch(error => {
-                        showLoading(false);
-                        document.getElementById('errorMessage').textContent = 'Network error. Please try again.';
-                        showContent('balanceError');
-                    });
-            }
-
-            function showLoading(show) {
-                document.getElementById('balanceLoading').style.display = show ? 'block' : 'none';
-                document.getElementById('balanceContent').style.display = 'none';
-                document.getElementById('balanceError').style.display = 'none';
-            }
-
-            function showContent(contentId) {
-                document.getElementById('balanceLoading').style.display = 'none';
-                document.getElementById('balanceContent').style.display = contentId === 'balanceContent' ? 'block' : 'none';
-                document.getElementById('balanceError').style.display = contentId === 'balanceError' ? 'block' : 'none';
-            }
-
-            if (checkBalanceBtn) {
-                checkBalanceBtn.addEventListener('click', function() {
-                    const modal = getModal();
-                    if (modal) modal.show();
-                    fetchWakanowBalance();
-                });
-            }
-
-            if (refreshBalanceBtn) {
-                refreshBalanceBtn.addEventListener('click', function() {
-                    fetchWakanowBalance();
-                });
-            }
-        });
     </script>
 @endpush

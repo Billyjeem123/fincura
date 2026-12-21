@@ -6,20 +6,15 @@ use App\Http\Controllers\v1\Admin\AdminController;
 use App\Http\Controllers\v1\Admin\AdminWalletTransactionController;
 use App\Http\Controllers\v1\Admin\CryptoController;
 use App\Http\Controllers\v1\Admin\EmailController;
-use App\Http\Controllers\v1\Admin\EpinRateController;
-use App\Http\Controllers\v1\Admin\EsimSettingsController;
-use App\Http\Controllers\v1\Admin\FlightManagementController;
 use App\Http\Controllers\v1\Admin\FxConversionManagementController;
 use App\Http\Controllers\v1\Admin\KycManagementController;
-use App\Http\Controllers\v1\Admin\MigrationRefundsController;
-use App\Http\Controllers\v1\Admin\NairaCardController;
 use App\Http\Controllers\v1\Admin\NetworkProviderController;
 use App\Http\Controllers\v1\Admin\PaymentWebhookAdminController;
 use App\Http\Controllers\v1\Admin\PlatformRevenueController;
 use App\Http\Controllers\v1\Admin\ProfileController;
+use App\Http\Controllers\v1\Admin\ProviderManagementController;
 use App\Http\Controllers\v1\Admin\PushNotificationController;
 use App\Http\Controllers\v1\Admin\ReferralManagementController;
-use App\Http\Controllers\v1\Admin\RestrictedUserController;
 use App\Http\Controllers\v1\Admin\RevenueSweepController;
 use App\Http\Controllers\v1\Admin\RewardsController;
 use App\Http\Controllers\v1\Admin\TransactionAnalyticsController;
@@ -57,8 +52,17 @@ Route::middleware('admin.auth')->prefix('admin')->group(function () {
      * Dashboard & Home
      */
     Route::get('/', [AdminController::class, 'index'])->name('admin.home');
-    Route::get('/admin/wakanow-balance', [AdminController::class, 'checkWakanowBalance'])->name('admin.wakanow.balance');
     Route::get('/logout', [AdminController::class, 'logout'])->name('admin.logout');
+
+    /**
+     * Centralized Manage Providers
+     */
+    Route::get('/providers', [ProviderManagementController::class, 'index'])
+        ->name('admin.providers.index')
+        ->middleware('admin.permission:manage settings');
+    Route::post('/providers/update', [ProviderManagementController::class, 'update'])
+        ->name('admin.providers.update')
+        ->middleware('admin.permission:manage settings');
 
 
     // Payment Webhooks (Nomba, etc.)
@@ -97,24 +101,6 @@ Route::middleware('admin.auth')->prefix('admin')->group(function () {
     // Unified Modal Fetcher
     Route::get('/user/{id}/details', [KycManagementController::class, 'getKycDetails'])->name('admin.kyc.user.details');
 
-
-    Route::prefix('flights')->name('admin.flights.')->group(function () {
-        Route::get('/', [FlightManagementController::class, 'index'])->name('index');
-        Route::get('/data', [FlightManagementController::class, 'getTransactionsData'])->name('data');
-        Route::get('/{id}/details', [FlightManagementController::class, 'getBookingDetails'])->name('details');
-        Route::post('/{id}/mark-ticketed', [FlightManagementController::class, 'markManuallyTicketed'])->name('mark-ticketed');
-        Route::post('/{id}/verified-refund', [FlightManagementController::class, 'processVerifiedRefund'])->name('verified-refund');
-    });
-
-    Route::prefix('restricted-users')->name('admin.restricted-users.')->middleware(['auth:admin'])->group(function () {
-        Route::get('/', [RestrictedUserController::class, 'index'])->name('index');
-        Route::get('/data', [RestrictedUserController::class, 'getData'])->name('data');
-        Route::get('/{id}/details', [RestrictedUserController::class, 'details'])->name('details');
-        Route::get('/{id}/transactions', [RestrictedUserController::class, 'transactionsIndex'])->name('transactions');
-        Route::get('/{id}/transactions/data', [RestrictedUserController::class, 'getTransactionsData'])->name('transactions.data');
-        Route::post('/{id}/migrate', [RestrictedUserController::class, 'migrateUser'])->name('migrate')->middleware('admin.permission:manage migrations|manage settings');
-    });
-
     Route::prefix('conversions')->name('admin.conversions.')->group(function () {
         Route::get('/', [FxConversionManagementController::class, 'index'])->name('index');
         Route::get('/data', [FxConversionManagementController::class, 'getData'])->name('data');
@@ -130,14 +116,13 @@ Route::middleware('admin.auth')->prefix('admin')->group(function () {
     Route::post('/admin/users/{user}/toggle-ban', [AdminController::class, 'toggleBan'])->name('admin.users.toggle-ban')->middleware('admin.permission:view all users|manage kyc');
     Route::get('/deleted-users', [AdminController::class, 'deletedUsers'])->name('admin.users.deleted');
     Route::get('/deleted-users/data', [AdminController::class, 'deletedUsersData'])->name('admin.users.deleted.data');
-    Route::delete('/admin/users/{id}/soft-delete', [AdminController::class, 'softDeleteUser'])->name('admin.users.soft-delete');
-    Route::post('/admin/users/{id}/restore', [AdminController::class, 'restoreUser'])->name('admin.users.restore');
+    Route::delete('/admin/users/{id}/soft-delete', [AdminController::class, 'softDeleteUser'])->name('admin.users.soft-delete')->middleware('admin.permission:manage user roles|manage kyc');
+    Route::post('/admin/users/{id}/restore', [AdminController::class, 'restoreUser'])->name('admin.users.restore')->middleware('admin.permission:manage user roles|manage kyc');
     Route::patch('/admin/users/{user}/tier', [AdminController::class, 'updateUserTier'])->name('admin.user.update-tier')->middleware('admin.permission:manage kyc');
     Route::patch('/admin/users/{user}/email', [AdminController::class, 'updateUserEmail'])
         ->name('admin.user.update-email')
         ->middleware('admin.permission:manage kyc');
-    Route::patch('/admin/users/{user}/tier', [AdminController::class, 'updateUserTier'])->name('admin.user.update-tier');
-    Route::put('/admin/users/{user}', [AdminController::class, 'updateUser'])->name('admin.users.update');
+    Route::put('/admin/users/{user}', [AdminController::class, 'updateUser'])->name('admin.users.update')->middleware('admin.permission:manage user roles|manage kyc');
     /**
      * Activity Logs
      */
@@ -151,19 +136,12 @@ Route::middleware('admin.auth')->prefix('admin')->group(function () {
      * Transaction Management
      */
     Route::get('/transaction-fee', [AdminController::class, 'getTransactionFees'])->name('transaction.fee');
-    Route::get('/deliveries-fee', [AdminController::class, 'getDeliveryFees'])->name('delivery.fee');
-    Route::get('/configure-payment-gateway', [TransactionFeeController::class, 'PaymentConfiguration'])->name('configure-payment');
     Route::post('/transaction-fee/update', [TransactionFeeController::class, 'updateTransactionFee'])->name('transaction-fee.update')->middleware('admin.permission:manage settings');
-    Route::put('/deliveries-fee/update', [TransactionFeeController::class, 'updateDeliveryFee'])->name('delivery-fee.update')->middleware('admin.permission:manage settings');
     Route::delete('/transaction-fee/{id}', [TransactionFeeController::class, 'deleteFee'])->name('transaction-fee.destroy')->middleware('admin.permission:manage settings');
-    Route::delete('/deliveries-fee/{id}', [TransactionFeeController::class, 'deleteDeliveryFee'])->name('delivery-fee.destroy')->middleware('admin.permission:manage settings');
     Route::get('/tier-settings', [AdminController::class, 'tierSettings'])->name('tier_settings');
     Route::get('/set-dollar-rate', [AdminController::class, 'setDollarRate'])->name('dollar_rate');
-    Route::get('/set-preferred-provider', [AdminController::class, 'setProvider'])->name('set_preferred_provider');
+    Route::get('/set-preferred-provider', fn () => redirect()->route('admin.providers.index'))->name('set_preferred_provider');
     Route::post('/save-dollar-rate', [AdminController::class, 'saveDollarRate'])->name('save_dollar_rate')->middleware('admin.permission:manage settings');
-    Route::get('/epin-rates', [EpinRateController::class, 'index'])->name('all.epin.rate');
-    Route::post('/set-ecard-rate', [EpinRateController::class, 'storeOrUpdate'])->name('store.epin.rate')->middleware('admin.permission:manage settings');
-    Route::delete('/ecard-rate/{id}', [EpinRateController::class, 'destroy'])->name('epin-rate.destroy')->middleware('admin.permission:manage settings');
     Route::post('/tiers', [AdminController::class, 'updateTier'])->name('tiers.update')->middleware('admin.permission:manage settings');
     Route::post('/save-transfer-fee', [TransactionFeeController::class, 'saveTransferFee'])->name('save.transfer.fee')->middleware('admin.permission:manage settings');
     Route::post('/settings/safehaven-sweep', [AdminController::class, 'saveSafeHavenSweepSettings'])->name('save.safehaven.sweep')->middleware('admin.permission:manage settings');
@@ -171,7 +149,6 @@ Route::middleware('admin.auth')->prefix('admin')->group(function () {
     Route::post('/settings/nomba-config', [AdminController::class, 'saveNombaAccountSettings'])->name('save.nomba.config')->middleware('admin.permission:manage settings');
     Route::post('/save-deposit-fee', [TransactionFeeController::class, 'saveTransferFeeDeposit'])->name('save.deposit.fee')->middleware('admin.permission:manage settings');
     Route::post('/save-transaction-fee', [TransactionFeeController::class, 'saveTransactionFee'])->name('transaction-fee.store')->middleware('admin.permission:manage settings');
-    Route::post('/save-deliveries-fee', [TransactionFeeController::class, 'saveDeliveryFee'])->name('delivery-fee.store')->middleware('admin.permission:manage settings');
     Route::get('/all-transaction', [AdminController::class, 'allTransactions'])->name('all.transactions');
     Route::get('/transactions/data', [AdminController::class, 'getTransactionsData'])->name('transactions.data');
     Route::get('/transactions/search', [AdminController::class, 'searchTransactions'])->name('transactions.search');
@@ -189,7 +166,7 @@ Route::middleware('admin.auth')->prefix('admin')->group(function () {
      */
     Route::get('/wallet-overview', [AdminController::class, 'walletOverview'])->name('wallet-report');
     Route::get('/wallet-funding', [AdminController::class, 'walletFund'])->name('wallet-funding');
-    Route::post('/admin/fund-wallet', [AdminWalletTransactionController::class, 'fund'])->name('admin.wallet.fund')->middleware('admin.permission:view wallet funding');
+    Route::post('/admin/fund-wallet', [AdminWalletTransactionController::class, 'fund'])->name('admin.wallet.fund')->middleware('admin.permission:manage wallet funding|manage settings');
     Route::get('/wallet-transactions/{id}', [AdminController::class, 'walletTransactions'])->name('wallet-transactions');
 
 
@@ -210,9 +187,9 @@ Route::middleware('admin.auth')->prefix('admin')->group(function () {
 
     Route::prefix('push-notification/settings')->name('admin.push-notification.settings.')->group(function () {
         Route::get('/', [PushNotificationController::class, 'settings'])->name('index');
-        Route::post('/', [PushNotificationController::class, 'saveSettings'])->name('save');
-        Route::delete('/', [PushNotificationController::class, 'deleteSettings'])->name('delete');
-        Route::post('/test', [PushNotificationController::class, 'sendTestPush'])->name('test');
+        Route::post('/', [PushNotificationController::class, 'saveSettings'])->name('save')->middleware('admin.permission:manage settings');
+        Route::delete('/', [PushNotificationController::class, 'deleteSettings'])->name('delete')->middleware('admin.permission:manage settings');
+        Route::post('/test', [PushNotificationController::class, 'sendTestPush'])->name('test')->middleware('admin.permission:manage settings');
     });
 
 
@@ -314,23 +291,6 @@ Route::middleware('admin.auth')->prefix('admin')->group(function () {
         ->name('admin.virtual-card.settings.store')->middleware('admin.permission:manage virtual cards|manage settings');
 
 
-    Route::get('migration/refunds', [MigrationRefundsController::class, 'index'])->name('migration_refunds');
-
-
-    Route::get('/esim/settings', [EsimSettingsController::class, 'index'])->name('esim.settings.index');
-    Route::post('/esim/settings', [EsimSettingsController::class, 'updateEsimSettings'])->name('esim.settings.update')->middleware('admin.permission:manage esim|manage settings');
-
-        // Naira Cards Management
-        Route::prefix('naira-cards')->name('naira-cards.')->group(function () {
-            Route::get('/', [NairaCardController::class, 'index'])->name('index');
-            Route::get('/{id}', [NairaCardController::class, 'show'])->name('show');
-            Route::post('/{id}/delivery/update-status', [NairaCardController::class, 'updateStatus'])->name('delivery.update-status')->middleware('admin.permission:manage naira cards');
-            Route::post('/{id}/card/update-status', [NairaCardController::class, 'deactivateCard'])->name('card.update-status')->middleware('admin.permission:manage naira cards');
-            Route::get('/{id}/view-card', [NairaCardController::class, 'viewCard'])->name('view-card');
-            Route::get('/transactions/all', [NairaCardController::class, 'transactions'])->name('transactions');
-            Route::get('/transactions/fee', [NairaCardController::class, 'getTransactionFees'])->name('transactions.fees');
-        });
-
     Route::get('/bill-payment-revenues', [\App\Http\Controllers\v1\Admin\RevenueBillController::class, 'index'])->name('bill.payment.revenue');
     Route::get('/transaction-revenues', [PlatformRevenueController::class, 'transactionRevenue'])->name('payment.revenue');
     Route::get('/virtual-cards', [PlatformRevenueController::class, 'virtualCardRevenue'])->name('virtual.revenue');
@@ -415,7 +375,6 @@ Route::middleware('admin.auth')->group(function () {
     // AJAX routes
     Route::get('/users/data', [AdminController::class, 'getUsersData'])->name('users.data');
     Route::post('/users/bulk-delete', [AdminController::class, 'bulkDeleteUsers'])->name('users.bulkDelete')->middleware('admin.permission:manage user roles');
-    Route::get('/balance/migration', [MigrationRefundsController::class, 'getMigrationUsersData'])->name('balance_migration');
     Route::get('/active/users/data', [AdminController::class, 'getAllActiveUsers'])->name('active.users.data');
     Route::get('/inactive/users/data', [AdminController::class, 'getAllInActiveUsers'])->name('inactive.users.data');
     Route::get('/activity/logs', [AdminController::class, 'getUsersActivityLogs'])->name('activity.users.logs');
@@ -428,7 +387,7 @@ Route::middleware('admin.auth')->group(function () {
     Route::get('/fraud-checks/data', [AdminController::class, 'fraudChecksData'])->name('fraud.checks.data');
     Route::get('/crypto-transaction/data', [CryptoController::class, 'allTransactionsData'])->name('all.crypto.data');
     Route::get('/revenue/data', [\App\Http\Controllers\v1\Admin\RevenueBillController::class, 'getRevenueData'])->name('revenue.data');
-    Route::get('/transaction-logs/data', [PlatformRevenueController::class, 'TransactionRevenueData'])->name('transactions.data');
+    Route::get('/transaction-logs/data', [PlatformRevenueController::class, 'TransactionRevenueData'])->name('revenue.transactions.data');
     Route::get('/virtual-cards/data', [PlatformRevenueController::class, 'virtualCardData'])->name('virtual-cards.data');
     Route::get('/analytics/transactions', [TransactionAnalyticsController::class, 'index'])
         ->name('transactions.analytics');

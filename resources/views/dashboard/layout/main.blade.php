@@ -40,7 +40,7 @@
     <link href="/assets/front-end/assets/css/unicons/css/unicons.css" rel="stylesheet" type="text/css" />
     <link href="/assets/front-end/assets/css/remixicon/remixicon.css" rel="stylesheet" type="text/css" />
     <link href="/assets/front-end/assets/css/mdi/css/materialdesignicons.min.css" rel="stylesheet" type="text/css" />
-    @if (config('app.name') === 'BillPay')
+    @if (config('app.name') === 'Fincura')
         <style>
             :root {
                 --ct-primary: #fa5c7c;

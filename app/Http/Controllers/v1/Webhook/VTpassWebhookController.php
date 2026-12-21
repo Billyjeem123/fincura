@@ -19,14 +19,17 @@ class VTpassWebhookController  extends Controller
 
     public function processVtPassWebHook(Request $request) {
         try {
-            # Verify VTpass webhook secret if configured (fail-closed when secret is set)
+            # Fail-closed VTpass webhook secret verification
             $expectedSecret = (string) config('services.vtpass.webhook_secret', '');
-            if ($expectedSecret !== '') {
-                $provided = (string) ($request->header('X-VTpass-Webhook-Secret') ?? $request->query('token', ''));
-                if ($provided === '' || !hash_equals($expectedSecret, $provided)) {
-                    BillLogger::warning('VTpass webhook denied: invalid or missing secret', ['ip' => $request->ip()]);
-                    return response()->json(['response' => 'unauthorized'], 401);
-                }
+            if ($expectedSecret === '') {
+                BillLogger::warning('VTpass webhook denied: webhook secret not configured', ['ip' => $request->ip()]);
+                return response()->json(['response' => 'unauthorized'], 401);
+            }
+
+            $provided = (string) ($request->header('X-VTpass-Webhook-Secret') ?? $request->query('token', ''));
+            if ($provided === '' || !hash_equals($expectedSecret, $provided)) {
+                BillLogger::warning('VTpass webhook denied: invalid or missing secret', ['ip' => $request->ip()]);
+                return response()->json(['response' => 'unauthorized'], 401);
             }
 
             # Get the raw JSON payload from the request body

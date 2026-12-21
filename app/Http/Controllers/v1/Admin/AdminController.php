@@ -11,7 +11,6 @@ use App\Models\Admin;
 use App\Models\AdminActivityLog;
 use App\Models\AdminRole;
 use App\Models\Announcement;
-use App\Models\DeliveryFee;
 use App\Models\FinancialDiscrepancy;
 use App\Models\FraudCheck;
 use App\Models\GiftCard;
@@ -136,52 +135,6 @@ class AdminController extends Controller
         ));
 
 }
-
-    public function checkWakanowBalance()
-    {
-        try {
-            $flightService = new \App\Services\FlightService();
-
-            $cachedBalance = \Illuminate\Support\Facades\Cache::get('wakanow_wallet_balance');
-
-            if ($cachedBalance) {
-                return response()->json([
-                    'success' => true,
-                    'message' => 'Wakanow wallet balance (cached)',
-                    'balance' => $cachedBalance,
-                    'cached' => true,
-                ]);
-            }
-
-            $response = $flightService->walletBalance();
-
-            if ($response['success']) {
-                $balance = $response['data']['Result']['Balance'] ?? $response['data']['Balance'] ?? $response['data']['balance'] ?? 0;
-
-                \Illuminate\Support\Facades\Cache::put('wakanow_wallet_balance', $balance, 1800);
-
-                return response()->json([
-                    'success' => true,
-                    'message' => 'Wakanow wallet balance retrieved successfully',
-                    'balance' => $balance,
-                    'cached' => false,
-                ]);
-            }
-
-            return response()->json([
-                'success' => false,
-                'message' => $response['message'] ?? 'Failed to fetch wallet balance',
-                'balance' => 0,
-            ], 400);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Error: ' . $e->getMessage(),
-                'balance' => 0,
-            ], 500);
-        }
-    }
 
 
     public function userManagement()
@@ -1156,13 +1109,6 @@ class AdminController extends Controller
             ->orderBy('type')
             ->paginate(15);
         return view('dashboard.transactions.transaction-fee', compact('fees'));
-    }
-
-    public function getDeliveryFees()
-    {
-        $fees = DeliveryFee::orderBy('state', 'asc')->get();
-
-        return view('dashboard.transactions.delivery-fee', compact('fees'));
     }
 
 
@@ -2228,16 +2174,38 @@ class AdminController extends Controller
 
             # Handle Betting Provider Update
             if (!empty($validated['preferred_betting_provider'])) {
-                $newBettingProvider = $validated['preferred_betting_provider'];
+                $previous = strtolower((string) Settings::get('preferred_betting_provider', 'ncwallet'));
+                $newBettingProvider = strtolower($validated['preferred_betting_provider']);
                 Settings::set('preferred_betting_provider', $newBettingProvider);
+
+                AdminActivityLog::create([
+                    'user_id'     => auth('admin')->id(),
+                    'activity'    => 'provider_switched',
+                    'description' => "Switched [betting] provider from [{$previous}] to [{$newBettingProvider}].",
+                    'page_url'    => $request->fullUrl(),
+                    'ip_address'  => $request->ip(),
+                    'user_agent'  => substr((string) $request->userAgent(), 0, 255),
+                    'properties'  => json_encode(['domain' => 'betting', 'previous_provider' => $previous, 'new_provider' => $newBettingProvider]),
+                ]);
 
                 return redirect()->back()->with('success', 'Default betting provider updated successfully to ' . strtoupper($newBettingProvider));
             }
 
             # Handle Payment Provider Update
             if (!empty($validated['preferred_provider'])) {
-                $newProvider = $validated['preferred_provider'];
+                $previous = strtolower((string) Settings::get('preferred_provider', 'safehaven'));
+                $newProvider = strtolower($validated['preferred_provider']);
                 Settings::set('preferred_provider', $newProvider);
+
+                AdminActivityLog::create([
+                    'user_id'     => auth('admin')->id(),
+                    'activity'    => 'provider_switched',
+                    'description' => "Switched [payment] provider from [{$previous}] to [{$newProvider}].",
+                    'page_url'    => $request->fullUrl(),
+                    'ip_address'  => $request->ip(),
+                    'user_agent'  => substr((string) $request->userAgent(), 0, 255),
+                    'properties'  => json_encode(['domain' => 'payment', 'previous_provider' => $previous, 'new_provider' => $newProvider]),
+                ]);
 
                 $result = (new VirtualAccountManager())->proceedToAccountCreation($newProvider);
                 $message = "Default payment provider updated successfully. " . ($result['message'] ?? '');

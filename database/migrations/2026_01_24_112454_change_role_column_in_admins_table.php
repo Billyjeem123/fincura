@@ -18,16 +18,17 @@ return new class extends Migration {
             $table->string('role')->change();
         });
 
-        // Modify the roles table with raw SQL
-        DB::statement("
-                   ALTER TABLE roles
-        MODIFY id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-        MODIFY name VARCHAR(255) NOT NULL,
-        MODIFY guard_name VARCHAR(255) NOT NULL DEFAULT 'admin',
-        MODIFY created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
-        MODIFY updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP;
-
-        ");
+        // Modify the roles table with raw SQL (MySQL only)
+        if (DB::getDriverName() === 'mysql') {
+            DB::statement("
+                ALTER TABLE roles
+                MODIFY id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                MODIFY name VARCHAR(255) NOT NULL,
+                MODIFY guard_name VARCHAR(255) NOT NULL DEFAULT 'admin',
+                MODIFY created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+                MODIFY updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP;
+            ");
+        }
     }
 
     /**
@@ -40,15 +41,15 @@ return new class extends Migration {
             $table->enum('role', ['super-admin', 'admin', 'manager'])->change();
         });
 
-        // Revert roles table to previous state if needed
-        // ⚠ You must define the previous column types exactly as they were
-        DB::statement("
-            ALTER TABLE roles
-            MODIFY id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-            MODIFY name VARCHAR(191) NOT NULL,
-            MODIFY guard_name VARCHAR(191) NOT NULL,
-            MODIFY created_at TIMESTAMP NULL,
-            MODIFY updated_at TIMESTAMP NULL
-        ");
+        if (DB::getDriverName() === 'mysql') {
+            DB::statement("
+                ALTER TABLE roles
+                MODIFY id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                MODIFY name VARCHAR(191) NOT NULL,
+                MODIFY guard_name VARCHAR(191) NOT NULL,
+                MODIFY created_at TIMESTAMP NULL,
+                MODIFY updated_at TIMESTAMP NULL
+            ");
+        }
     }
 };

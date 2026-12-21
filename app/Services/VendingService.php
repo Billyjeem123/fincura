@@ -17,17 +17,26 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 class VendingService {
-    protected VtPassService $vtPassService;
-    protected reloadlyService $reloadlyService;
+    /**
+     * Allowlisted bill/vending provider classes resolved lazily on demand.
+     */
+    public const PROVIDERS = [
+        'vtpass'    => VtPassService::class,
+        'safehaven' => SafeHavenBillService::class,
+    ];
 
-    protected  $tracker;
+    private const INTERNAL_PROVIDERS = [
+        'vtpass'    => VtPassService::class,
+        'safehaven' => SafeHavenBillService::class,
+        'reloadly'  => ReloadlyService::class,
+    ];
+
+    protected ActivityTracker $tracker;
+
     public function __construct()
     {
-        $this->vtPassService = new VtPassService;
-        $this->reloadlyService = new ReloadlyService;
+        // Zero eager provider instantiation — providers are resolved lazily via app($class).
         $this->tracker = new ActivityTracker();
-        $this->ninePSB = new NinePSBBILLService();
-        $this->safehaven = new SafeHavenBillService();
     }
 
     public function getAirtimeList(): JsonResponse
@@ -158,17 +167,19 @@ class VendingService {
     }
 
 
-    public function preferredBillProvider($type=null): string
+    public function preferredBillProvider($type = null): string
     {
-        $settings = Settings::get('preferred_provider');
+        if ($type === 'giftcard') {
+            return 'reloadly';
+        }
 
-        if($type === "giftcard"){
-            return  "reloadly";
+        $configured = strtolower((string) Settings::get('preferred_bill_provider', 'vtpass'));
+
+        if (array_key_exists($configured, self::PROVIDERS)) {
+            return $configured;
         }
-        if ($settings === "9psb") {
-            return "9psb";
-        }
-        return "vtpass";
+
+        return 'vtpass';
     }
 
 
@@ -364,15 +375,16 @@ class VendingService {
     }
 
 
-    private function resolveVendingService(string $providerKey): ?object
+    public function resolveVendingService(string $providerKey): ?object
     {
-        $services = [
-            'vtpass' => $this->vtPassService,
-            'reloadly' => $this->reloadlyService,
-            '9psb' => $this->ninePSB,
-            'safehaven' => $this->safehaven
-        ];
-        return $services[$providerKey] ?? null;
+        $key = strtolower(trim($providerKey));
+        $class = self::INTERNAL_PROVIDERS[$key] ?? null;
+
+        if ($class === null) {
+            return null;
+        }
+
+        return app($class);
     }
 
     private function processVendingRequest(array $data, string $type, string $envKey, string $method): JsonResponse

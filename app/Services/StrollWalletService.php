@@ -2221,7 +2221,7 @@ class StrollWalletService
 
     public function getStrowalletMode(): ?string
     {
-        return env('STROWALLET_MODE') === 'sandbox' ? 'sandbox' : null;
+        return config('services.strollwallet.mode') === 'sandbox' ? 'sandbox' : null;
     }
     /**
      * Verify user's transaction PIN

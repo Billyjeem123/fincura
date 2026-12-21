@@ -47,8 +47,8 @@ class Kernel extends ConsoleKernel
             ->withoutOverlapping()
             ->onOneServer();
 
-        $schedule->command('migrations:retry-failed --limit=25')
-            ->everyFifteenMinutes()
+        $schedule->command('korapay:reconcile-payouts --limit=50')
+            ->everyFiveMinutes()
             ->withoutOverlapping(10)
             ->onOneServer();
     }
